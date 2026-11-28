@@ -59,13 +59,30 @@ systemctl daemon-reload
 SIGTEST_GPGHOME=
 SIGTEST_OTHERHOME=
 ZEROFILL_LOOP=
+ZEROFILL_MOUNT=
+RPTEST_GPGHOME=
 
 at_exit() {
     set +e
 
     systemctl stop test-sysupdate-notify-recorder.socket
+    systemctl stop test-72-http-a.service test-72-http-b.service
     rm -f /run/systemd/system/test-sysupdate-notify-recorder.socket \
           /run/systemd/system/test-sysupdate-notify-recorder@.service
+
+    systemctl stop test-sysupdate-provider-a.socket test-sysupdate-provider-b.socket
+    rm -f /run/systemd/system/test-sysupdate-provider-{a,b}.socket \
+          /run/systemd/system/test-sysupdate-provider-{a,b}@.service
+    systemctl stop test-sysupdate-provider-c.service
+    rm -rf /run/systemd/sysupdate/provider /tmp/test-sysupdate-provider-c /etc/sysupdate.bonly.d /run/sysupdate.bonly.component
+    systemctl stop test-sysupdate-resource-provider.socket test-sysupdate-provider-d.socket
+    rm -f /run/systemd/system/test-sysupdate-resource-provider.socket \
+          /run/systemd/system/test-sysupdate-resource-provider@.service \
+          /run/systemd/system/test-sysupdate-provider-d.socket \
+          /run/systemd/system/test-sysupdate-provider-d@.service
+    if [ "${RPTEST_GPGHOME:-}" != "" ]; then
+        gpgconf --homedir "$RPTEST_GPGHOME" --kill all 2>/dev/null
+    fi
 
     losetup -n --output NAME --associated "$BACKING_FILE" | while read -r loop_dev; do
         losetup --detach "$loop_dev"
@@ -77,6 +94,9 @@ at_exit() {
     if [ "$SIGTEST_OTHERHOME" != "" ]; then
         gpgconf --homedir "$SIGTEST_OTHERHOME" --kill all 2>/dev/null
     fi
+    if [ "$ZEROFILL_MOUNT" != "" ]; then
+        umount "$ZEROFILL_MOUNT"
+    fi
     if [ "$ZEROFILL_LOOP" != "" ]; then
         losetup --detach "$ZEROFILL_LOOP"
     fi
@@ -85,6 +105,12 @@ at_exit() {
 }
 
 trap at_exit EXIT
+
+# Don't crash when no targets are defined
+if [[ -x "$UPDATECTL" ]]; then
+    (! "$UPDATECTL" update |& tee "$WORKDIR"/updatectl-update-no-targets)
+    grep "No targets found" "$WORKDIR"/updatectl-update-no-targets >/dev/null
+fi
 
 update_checksums() {
     (cd "$WORKDIR/source" && rm -f BEST-BEFORE-* && sha256sum uki* part* dir-*.tar.gz linux* >SHA256SUMS)
@@ -751,13 +777,13 @@ Path=/var/lib/portables
 MatchPattern=some-component_@v
 CurrentSymlink=some-component
 EOF
-"$SYSUPDATE" --json=short components | grep -F '{"default":false,"components":["some-component"]}' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.default == false and .components == ["some-component"]' >/dev/null
 component_output="$("$SYSUPDATE" components)"
 grep -F "https://example.com/some-component" <<<"$component_output" >/dev/null
 grep -F "https://example.com/some-component-more" <<<"$component_output" >/dev/null
 varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '.targets | all(.id.class != "host")' >/dev/null
 mkdir /run/sysupdate.d
-"$SYSUPDATE" --json=short components | grep -F '{"default":false,"components":["some-component"]}' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.default == false and .components == ["some-component"]' >/dev/null
 varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '.targets | all(.id.class != "host")' >/dev/null
 [[ $(varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -r '.targets[0].id.name') == "some-component" ]]
 
@@ -975,6 +1001,519 @@ rm -rf "$WORKDIR/root-definitions"
 rm "$CONFIGDIR/01-tiny-url.transfer"
 rm "$WORKDIR/source/tiny-v1.bin"
 rm "$WORKDIR/source/SHA256SUMS"
+
+# ManifestPath= allows serving the manifest from a different location than the payload files, which are
+# still acquired relative to Path=
+MP="$WORKDIR/manifest-path"
+rm -rf "$MP"
+mkdir -p "$MP/definitions" "$MP/bad-definitions" "$MP/payload" "$MP/manifests" "$MP/target"
+head -c 1000 /dev/urandom >"$MP/payload/mp-v1.bin"
+(cd "$MP/payload" && sha256sum mp-v1.bin >"$MP/manifests/SHA256SUMS")
+cat >"$MP/definitions/01-mp.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$MP/payload
+ManifestFormat=sha256sums
+ManifestPath=file://$MP/manifests/SHA256SUMS
+MatchPattern=mp-@v.bin
+
+[Target]
+Type=regular-file
+Path=$MP/target
+MatchPattern=mp-@v.bin
+InstancesMax=2
+EOF
+"$SYSUPDATE" --definitions="$MP/definitions" --verify=no update
+cmp "$MP/payload/mp-v1.bin" "$MP/target/mp-v1.bin"
+# Without ManifestPath= (or with it reset to empty) the manifest is looked for next to the payload, where
+# there is none
+sed 's|^ManifestPath=.*|&\nManifestPath=|' "$MP/definitions/01-mp.transfer" >"$MP/bad-definitions/01-mp.transfer"
+(! "$SYSUPDATE" --definitions="$MP/bad-definitions" --verify=no list)
+# Only SHA256SUMS and UAPI.16 manifests are supported
+sed 's|^ManifestFormat=.*|ManifestFormat=mtree|' "$MP/definitions/01-mp.transfer" >"$MP/bad-definitions/01-mp.transfer"
+(! "$SYSUPDATE" --definitions="$MP/bad-definitions" --verify=no list) |& grep -F "Manifest format 'mtree' not supported" >/dev/null
+# ManifestPath= must be a URL, and is only supported for URL sources
+sed 's|^ManifestPath=.*|ManifestPath=/foo/SHA256SUMS|' "$MP/definitions/01-mp.transfer" >"$MP/bad-definitions/01-mp.transfer"
+(! "$SYSUPDATE" --definitions="$MP/bad-definitions" --verify=no list) |& grep -F "Manifest path is not a valid" >/dev/null
+sed -e 's|^Type=url-file|Type=regular-file|' -e "s|^Path=file://|Path=|" "$MP/definitions/01-mp.transfer" >"$MP/bad-definitions/01-mp.transfer"
+(! "$SYSUPDATE" --definitions="$MP/bad-definitions" --verify=no list) |& grep -F "ManifestPath= is only supported for URL sources" >/dev/null
+rm -rf "$MP"
+
+# Check that the sources listed in the "contents" arrays of a UAPI.16 manifest are honoured: "file"
+# entries are fetched relative to Path= (not relative to ManifestPath=), "url" entries from the specified
+# URL, "literal" and "url" entries may carry the file embedded in more data (at "offset"), and alternative
+# sources are tried in order. Entries without "file", "url" and "literal" refer to a file of the object's
+# name relative to Path=, and an empty "literal" makes an empty file. Files without "contents" are
+# acquired by name, as they are, i.e. without decompression.
+rm -rf "$WORKDIR/uapi16"
+mkdir -p "$WORKDIR/uapi16/payload/blobs" "$WORKDIR/uapi16/manifest/blobs" "$WORKDIR/uapi16/remote" "$WORKDIR/uapi16/target"
+head -c 3000 /dev/urandom >"$WORKDIR/uapi16/alt-v1.bin"
+cp "$WORKDIR/uapi16/alt-v1.bin" "$WORKDIR/uapi16/payload/blobs/alt-v1.bin"
+# A decoy next to the manifest, which must not be used, as "file" entries are not relative to ManifestPath=
+head -c 3000 /dev/urandom >"$WORKDIR/uapi16/manifest/blobs/alt-v1.bin"
+head -c 2000 /dev/urandom >"$WORKDIR/uapi16/implied-v1.bin"
+cp "$WORKDIR/uapi16/implied-v1.bin" "$WORKDIR/uapi16/payload/implied-v1.bin"
+: >"$WORKDIR/uapi16/empty-v1.bin"
+head -c 5000 /dev/urandom >"$WORKDIR/uapi16/remote-v1.bin"
+gzip -k -f "$WORKDIR/uapi16/remote-v1.bin"
+mv "$WORKDIR/uapi16/remote-v1.bin.gz" "$WORKDIR/uapi16/remote/"
+printf 'inline payload\n' >"$WORKDIR/uapi16/inline-v1.bin"
+{ printf 'garbage'; cat "$WORKDIR/uapi16/inline-v1.bin"; printf 'trailing garbage'; } >"$WORKDIR/uapi16/inline-v1.literal"
+head -c 4000 /dev/urandom | gzip >"$WORKDIR/uapi16/plain-v1.bin"
+cp "$WORKDIR/uapi16/plain-v1.bin" "$WORKDIR/uapi16/payload/plain-v1.bin"
+# A disk image like source, which carries the file at an offset, followed by more data
+head -c 6000 /dev/urandom >"$WORKDIR/uapi16/slice-v1.bin"
+cp "$WORKDIR/uapi16/slice-v1.bin" "$WORKDIR/uapi16/rawslice-v1.bin"
+{ head -c 1000 /dev/urandom; cat "$WORKDIR/uapi16/slice-v1.bin"; head -c 2000 /dev/urandom; } >"$WORKDIR/uapi16/remote/disk.raw"
+gzip -k -f "$WORKDIR/uapi16/remote/disk.raw"
+sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
+{
+    printf '\036{"mediaType":"application/vnd.uapi.16.manifest"}\n'
+    # The first source does not exist, the second one is found relative to Path=
+    printf '\036{"name":"alt-v1.bin","size":%s,"sha256":"%s","contents":[{"file":"blobs/missing-v1.bin"},{"file":"blobs/alt-v1.bin"}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/alt-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/alt-v1.bin")"
+    # The source refers to the file of the object's name relative to Path= implicitly
+    printf '\036{"name":"implied-v1.bin","size":%s,"sha256":"%s","contents":[{}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/implied-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/implied-v1.bin")"
+    # An empty file carried inline
+    printf '\036{"name":"empty-v1.bin","size":0,"sha256":"%s","contents":[{"literal":""}]}\n' \
+        "$(sha256_of "$WORKDIR/uapi16/empty-v1.bin")"
+    printf '\036{"name":"remote-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"file://%s/uapi16/remote/remote-v1.bin.gz","encoding":"gzip","encodedSize":%s,"encodedSha256":"%s","originalSize":%s,"originalSha256":"%s"}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/remote-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/remote-v1.bin")" "$WORKDIR" \
+        "$(stat -c %s "$WORKDIR/uapi16/remote/remote-v1.bin.gz")" "$(sha256_of "$WORKDIR/uapi16/remote/remote-v1.bin.gz")" \
+        "$(stat -c %s "$WORKDIR/uapi16/remote-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/remote-v1.bin")"
+    # The file sits at an offset inside the inline data
+    printf '\036{"name":"inline-v1.bin","size":%s,"sha256":"%s","contents":[{"literal":"%s","offset":7,"originalSize":%s,"originalSha256":"%s"}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/inline-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/inline-v1.bin")" "$(base64 -w0 "$WORKDIR/uapi16/inline-v1.literal")" \
+        "$(stat -c %s "$WORKDIR/uapi16/inline-v1.literal")" "$(sha256_of "$WORKDIR/uapi16/inline-v1.literal")"
+    # No sources listed: acquired by name relative to Path=, and must not be decompressed even though it is
+    # gzip data, as the digest covers the file as it is
+    printf '\036{"name":"plain-v1.bin","size":%s,"sha256":"%s"}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/plain-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/plain-v1.bin")"
+    # The file is a range of the decoded data of a source that is verified as a whole
+    printf '\036{"name":"slice-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"file://%s/uapi16/remote/disk.raw.gz","encoding":"gzip","encodedSha256":"%s","originalSize":%s,"offset":1000}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/slice-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/slice-v1.bin")" "$WORKDIR" \
+        "$(sha256_of "$WORKDIR/uapi16/remote/disk.raw.gz")" "$(stat -c %s "$WORKDIR/uapi16/remote/disk.raw")"
+    # The same, but without a digest of the source, hence only verified against the file's digest
+    printf '\036{"name":"rawslice-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"file://%s/uapi16/remote/disk.raw","originalSize":%s,"offset":1000}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/slice-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/slice-v1.bin")" "$WORKDIR" \
+        "$(stat -c %s "$WORKDIR/uapi16/remote/disk.raw")"
+    # The source matches its digest, but the range at the offset is not the file
+    printf '\036{"name":"badslice-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"file://%s/uapi16/remote/disk.raw.gz","encoding":"gzip","encodedSha256":"%s","originalSize":%s,"offset":999}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/slice-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/slice-v1.bin")" "$WORKDIR" \
+        "$(sha256_of "$WORKDIR/uapi16/remote/disk.raw.gz")" "$(stat -c %s "$WORKDIR/uapi16/remote/disk.raw")"
+    # The encoded data matches its digest, but does not decode to the file
+    printf '\036{"name":"bad-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"file://%s/uapi16/remote/remote-v1.bin.gz","encoding":"gzip","encodedSha256":"%s"}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/remote-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/alt-v1.bin")" "$WORKDIR" \
+        "$(sha256_of "$WORKDIR/uapi16/remote/remote-v1.bin.gz")"
+    printf '\036{"mediaType":"application/vnd.uapi.16.trailer"}\n'
+} >"$WORKDIR/uapi16/manifest/Uapi16Manifest"
+for f in alt implied empty remote inline plain slice rawslice; do
+    cat >"$CONFIGDIR/01-uapi16-$f.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$WORKDIR/uapi16/payload
+ManifestFormat=uapi16
+ManifestPath=file://$WORKDIR/uapi16/manifest/Uapi16Manifest
+MatchPattern=$f-@v.bin
+
+[Target]
+Type=regular-file
+Path=$WORKDIR/uapi16/target
+MatchPattern=$f-@v.bin
+InstancesMax=2
+EOF
+done
+"$SYSUPDATE" --verify=no update
+for f in alt implied empty remote inline plain slice rawslice; do
+    cmp "$WORKDIR/uapi16/$f-v1.bin" "$WORKDIR/uapi16/target/$f-v1.bin"
+done
+
+# The decoded data is verified against the file's digest, not just the encoded data against its own
+mkdir -p "$WORKDIR/uapi16/bad-definitions"
+sed 's/^MatchPattern=alt-/MatchPattern=bad-/' "$CONFIGDIR/01-uapi16-alt.transfer" >"$WORKDIR/uapi16/bad-definitions/bad.transfer"
+(! "$SYSUPDATE" --definitions="$WORKDIR/uapi16/bad-definitions" --verify=no update)
+[[ ! -e "$WORKDIR/uapi16/target/bad-v1.bin" ]]
+sed -i 's/^MatchPattern=bad-/MatchPattern=badslice-/' "$WORKDIR/uapi16/bad-definitions/bad.transfer"
+(! "$SYSUPDATE" --definitions="$WORKDIR/uapi16/bad-definitions" --verify=no update)
+[[ ! -e "$WORKDIR/uapi16/target/badslice-v1.bin" ]]
+
+# systemd-pull cannot acquire a tarball that is embedded in a larger source, and we cannot cut into encoded
+# inline data, hence such sources are ignored, and the next source listed is used instead
+mkdir -p "$WORKDIR/uapi16/ranged/definitions" "$WORKDIR/uapi16/ranged/tree" "$WORKDIR/uapi16/ranged/dirs" "$WORKDIR/uapi16/ranged/target"
+printf 'tarball payload\n' >"$WORKDIR/uapi16/ranged/tree/file.txt"
+tar -C "$WORKDIR/uapi16/ranged/tree" -cf "$WORKDIR/uapi16/ranged/tree-v1.tar" .
+{ head -c 512 /dev/zero; cat "$WORKDIR/uapi16/ranged/tree-v1.tar"; } >"$WORKDIR/uapi16/ranged/embedded.raw"
+printf 'encoded inline payload\n' >"$WORKDIR/uapi16/ranged/enc-v1.bin"
+{ printf 'garbage'; cat "$WORKDIR/uapi16/ranged/enc-v1.bin"; } | gzip >"$WORKDIR/uapi16/ranged/enc-v1.literal.gz"
+{
+    printf '\036{"mediaType":"application/vnd.uapi.16.manifest"}\n'
+    printf '\036{"name":"tree-v1.tar","size":%s,"sha256":"%s","contents":[{"url":"file://%s/uapi16/ranged/embedded.raw","offset":512},{"url":"file://%s/uapi16/ranged/tree-v1.tar"}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/ranged/tree-v1.tar")" "$(sha256_of "$WORKDIR/uapi16/ranged/tree-v1.tar")" "$WORKDIR" "$WORKDIR"
+    printf '\036{"name":"enc-v1.bin","size":%s,"sha256":"%s","contents":[{"literal":"%s","encoding":"gzip","offset":7},{"literal":"%s"}]}\n' \
+        "$(stat -c %s "$WORKDIR/uapi16/ranged/enc-v1.bin")" "$(sha256_of "$WORKDIR/uapi16/ranged/enc-v1.bin")" \
+        "$(base64 -w0 "$WORKDIR/uapi16/ranged/enc-v1.literal.gz")" "$(base64 -w0 "$WORKDIR/uapi16/ranged/enc-v1.bin")"
+    printf '\036{"mediaType":"application/vnd.uapi.16.trailer"}\n'
+} >"$WORKDIR/uapi16/ranged/Uapi16Manifest"
+cat >"$WORKDIR/uapi16/ranged/definitions/01-tree.transfer" <<EOF
+[Source]
+Type=url-tar
+Path=file://$WORKDIR/uapi16/ranged
+ManifestFormat=uapi16
+ManifestPath=file://$WORKDIR/uapi16/ranged/Uapi16Manifest
+MatchPattern=tree-@v.tar
+
+[Target]
+Type=directory
+Path=$WORKDIR/uapi16/ranged/dirs
+MatchPattern=tree-@v
+EOF
+cat >"$WORKDIR/uapi16/ranged/definitions/02-enc.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$WORKDIR/uapi16/ranged
+ManifestFormat=uapi16
+ManifestPath=file://$WORKDIR/uapi16/ranged/Uapi16Manifest
+MatchPattern=enc-@v.bin
+
+[Target]
+Type=regular-file
+Path=$WORKDIR/uapi16/ranged/target
+MatchPattern=enc-@v.bin
+EOF
+"$SYSUPDATE" --definitions="$WORKDIR/uapi16/ranged/definitions" --verify=no update &>"$WORKDIR/uapi16/ranged/update.log"
+grep -F "File 'tree-v1.tar' has a source that carries more than the file, which is not supported for tarballs, ignoring source." "$WORKDIR/uapi16/ranged/update.log" >/dev/null
+grep -F "File 'enc-v1.bin' has encoded inline data that carries more than the file, ignoring source." "$WORKDIR/uapi16/ranged/update.log" >/dev/null
+cmp "$WORKDIR/uapi16/ranged/tree/file.txt" "$WORKDIR/uapi16/ranged/dirs/tree-v1/file.txt"
+cmp "$WORKDIR/uapi16/ranged/enc-v1.bin" "$WORKDIR/uapi16/ranged/target/enc-v1.bin"
+
+# The "httpHeaders" field of "contents" entries lists additional HTTP header fields to send when acquiring
+# the "url", but only to its origin, i.e. never to wherever a redirect to another origin points to. Two
+# minimal HTTP servers (i.e. two origins, as they listen on different ports), where the first path component
+# selects the behaviour: "auth" serves the file only if the expected header fields are sent, "same"
+# requires them too and redirects to "auth" on the same origin, "cross" requires them too and redirects to
+# "open" on the other origin, "open" serves the file unconditionally, "hop" redirects to "open" on the other
+# origin unconditionally, and "loop" redirects to itself forever. Each request is logged with its
+# "Authorization:" and "X-Test:" headers.
+HH="$WORKDIR/uapi16/http-headers"
+mkdir -p "$HH/srv" "$HH/target" "$HH/definitions" "$HH/bad-definitions"
+cat >"$HH/server.py" <<'EOF'
+import http.server, os, socketserver, sys
+
+port, root, log, peer = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        mode, _, name = self.path.lstrip('/').partition('/')
+        auth = self.headers.get('Authorization')
+        xtest = self.headers.get('X-Test')
+        with open(log, 'a') as f:
+            print(port, mode, name, auth or '-', xtest or '-', file=f)
+
+        if mode not in ('open', 'hop', 'loop') and (auth != 'Bearer s3cret' or xtest != 'foo'):
+            self.send_error(401)
+            return
+
+        location = {
+            'same': f'/auth/{name}',
+            'cross': f'{peer}/open/{name}',
+            'hop': f'{peer}/open/{name}',
+            'loop': f'/loop/{name}',
+        }.get(mode)
+        if location:
+            # Send a body, which must not end up in the downloaded file
+            body = b'<html>Moved</html>'
+            self.send_response(301 if mode == 'hop' else 302)
+            self.send_header('Location', location)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        try:
+            with open(os.path.join(root, os.path.basename(name)), 'rb') as f:
+                data = f.read()
+        except FileNotFoundError:
+            self.send_error(404)
+            return
+
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+# See TEST-25-IMPORT for why we use TCPServer with SO_REUSEADDR rather than HTTPServer
+class Server(socketserver.TCPServer):
+    allow_reuse_address = True
+
+Server(('127.0.0.1', port), Handler).serve_forever()
+EOF
+systemd-run --unit=test-72-http-a -p Type=exec python3 "$HH/server.py" 8072 "$HH/srv" "$HH/requests.log" http://127.0.0.1:8073
+systemd-run --unit=test-72-http-b -p Type=exec python3 "$HH/server.py" 8073 "$HH/srv" "$HH/requests.log" http://127.0.0.1:8072
+head -c 3000 /dev/urandom >"$HH/srv/probe"
+for port in 8072 8073; do
+    timeout 30 bash -c "until curl -sf -o /dev/null http://127.0.0.1:$port/open/probe; do sleep .5; done"
+done
+
+HH_HEADERS='{"Authorization":"Bearer s3cret","X-Test":"foo"}'
+for f in auth same cross noauth; do
+    head -c 3000 /dev/urandom >"$HH/srv/hh$f-v1.bin"
+done
+{
+    printf '\036{"mediaType":"application/vnd.uapi.16.manifest"}\n'
+    # The first source asks for a header field we manage ourselves, and hence is ignored
+    printf '\036{"name":"hhauth-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"http://127.0.0.1:8072/never/hhauth-v1.bin","httpHeaders":{"Range":"bytes=0-"}},{"url":"http://127.0.0.1:8072/auth/hhauth-v1.bin","httpHeaders":%s}]}\n' \
+        "$(stat -c %s "$HH/srv/hhauth-v1.bin")" "$(sha256_of "$HH/srv/hhauth-v1.bin")" "$HH_HEADERS"
+    for f in same cross; do
+        printf '\036{"name":"hh%s-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"http://127.0.0.1:8072/%s/hh%s-v1.bin","httpHeaders":%s}]}\n' \
+            "$f" "$(stat -c %s "$HH/srv/hh$f-v1.bin")" "$(sha256_of "$HH/srv/hh$f-v1.bin")" "$f" "$f" "$HH_HEADERS"
+    done
+    # Without the header fields the server refuses access
+    printf '\036{"name":"hhnoauth-v1.bin","size":%s,"sha256":"%s","contents":[{"url":"http://127.0.0.1:8072/auth/hhnoauth-v1.bin"}]}\n' \
+        "$(stat -c %s "$HH/srv/hhnoauth-v1.bin")" "$(sha256_of "$HH/srv/hhnoauth-v1.bin")"
+    printf '\036{"mediaType":"application/vnd.uapi.16.trailer"}\n'
+} >"$HH/Uapi16Manifest"
+for f in auth same cross noauth; do
+    cat >"$HH/definitions/01-hh$f.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$HH/srv
+ManifestFormat=uapi16
+ManifestPath=file://$HH/Uapi16Manifest
+MatchPattern=hh$f-@v.bin
+
+[Target]
+Type=regular-file
+Path=$HH/target
+MatchPattern=hh$f-@v.bin
+EOF
+done
+mv "$HH/definitions/01-hhnoauth.transfer" "$HH/bad-definitions/"
+
+: >"$HH/requests.log"
+"$SYSUPDATE" --definitions="$HH/definitions" --verify=no update &>"$HH/update.log"
+for f in auth same cross; do
+    cmp "$HH/srv/hh$f-v1.bin" "$HH/target/hh$f-v1.bin"
+done
+grep -F "File 'hhauth-v1.bin' has a source with HTTP header field 'Range' we manage ourselves, ignoring source." "$HH/update.log" >/dev/null
+# The ignored source is never requested
+(! grep -F ' never ' "$HH/requests.log")
+grep -x '8072 auth hhauth-v1.bin Bearer s3cret foo' "$HH/requests.log" >/dev/null
+# Redirects to the same origin keep the header fields…
+grep -x '8072 same hhsame-v1.bin Bearer s3cret foo' "$HH/requests.log" >/dev/null
+grep -x '8072 auth hhsame-v1.bin Bearer s3cret foo' "$HH/requests.log" >/dev/null
+# …but redirects to another origin do not
+grep -x '8072 cross hhcross-v1.bin Bearer s3cret foo' "$HH/requests.log" >/dev/null
+grep -x '8073 open hhcross-v1.bin - -' "$HH/requests.log" >/dev/null
+(! grep -E 's3cret|foo' <(grep '^8073 ' "$HH/requests.log"))
+
+: >"$HH/requests.log"
+(! "$SYSUPDATE" --definitions="$HH/bad-definitions" --verify=no update)
+test ! -e "$HH/target/hhnoauth-v1.bin"
+grep -x '8072 auth hhnoauth-v1.bin - -' "$HH/requests.log" >/dev/null
+
+PULL=/usr/lib/systemd/systemd-pull
+
+# systemd-pull reads the header fields in HTTP's own format (one "Name: value" line each) from a file (or
+# from a file descriptor passed in via the socket activation protocol, which is how sysupdate does it)
+printf 'Authorization: Bearer s3cret\r\nX-Test:   foo \n\n' >"$HH/headers"
+: >"$HH/requests.log"
+"$PULL" raw --verify=no --direct --http-headers="$HH/headers" http://127.0.0.1:8072/cross/hhauth-v1.bin "$HH/pulled.bin"
+cmp "$HH/srv/hhauth-v1.bin" "$HH/pulled.bin"
+grep -x '8072 cross hhauth-v1.bin Bearer s3cret foo' "$HH/requests.log" >/dev/null
+grep -x '8073 open hhauth-v1.bin - -' "$HH/requests.log" >/dev/null
+printf 'Host: example.com\n' >"$HH/bad-headers"
+(! "$PULL" raw --verify=no --direct --http-headers="$HH/bad-headers" http://127.0.0.1:8072/auth/hhauth-v1.bin "$HH/pulled2.bin") |& \
+    grep -F "HTTP header field 'Host' is managed by systemd-pull itself, refusing." >/dev/null
+printf 'X-Foo: a\nx-foo: b\n' >"$HH/bad-headers"
+(! "$PULL" raw --verify=no --direct --http-headers="$HH/bad-headers" http://127.0.0.1:8072/auth/hhauth-v1.bin "$HH/pulled2.bin") |& \
+    grep -F "contain duplicate fields" >/dev/null
+test ! -e "$HH/pulled2.bin"
+
+# systemd-pull always follows redirects itself, also if there are no header fields to send…
+: >"$HH/requests.log"
+"$PULL" raw --verify=no --direct http://127.0.0.1:8072/hop/hhauth-v1.bin "$HH/pulled3.bin"
+cmp "$HH/srv/hhauth-v1.bin" "$HH/pulled3.bin"
+grep -x '8072 hop hhauth-v1.bin - -' "$HH/requests.log" >/dev/null
+grep -x '8073 open hhauth-v1.bin - -' "$HH/requests.log" >/dev/null
+# …and gives up eventually
+(! "$PULL" raw --verify=no --direct http://127.0.0.1:8072/loop/hhauth-v1.bin "$HH/pulled4.bin") |& \
+    grep -F "Too many HTTP redirects" >/dev/null
+
+systemctl stop test-72-http-a.service test-72-http-b.service
+
+# UAPI.16 manifests carry their signature inline, which is verified against the certificates in the VOA
+# hierarchy (role "manifest", context "sysupdate") if verification is enabled
+if command -v openssl >/dev/null; then
+    VOA_OS="$(. /etc/os-release; echo "${ID:-linux}")"
+    VOA_DIR="/run/voa/$VOA_OS/manifest/sysupdate/x509"
+    S="$WORKDIR/uapi16/signed"
+    mkdir -p "$S/payload" "$S/target" "$S/definitions"
+    head -c 2000 /dev/urandom >"$S/payload/signed-v1.bin"
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$S/good.key" -out "$S/good.crt" -subj /CN=good -days 2 2>/dev/null
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$S/other.key" -out "$S/other.crt" -subj /CN=other -days 2 2>/dev/null
+    systemd-manifest make --private-key="$S/good.key" --certificate="$S/good.crt" "$S/payload" >"$S/Uapi16Manifest"
+    systemd-manifest make "$S/payload" >"$S/Unsigned.Uapi16Manifest"
+    cat >"$S/definitions/signed.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$S/payload
+ManifestFormat=uapi16
+ManifestPath=file://$S/Uapi16Manifest
+MatchPattern=signed-@v.bin
+
+[Target]
+Type=regular-file
+Path=$S/target
+MatchPattern=signed-@v.bin
+EOF
+    sed "s|^ManifestPath=.*|ManifestPath=file://$S/Unsigned.Uapi16Manifest|" "$S/definitions/signed.transfer" >"$S/unsigned.transfer"
+
+    # No certificates installed: refused
+    (! "$SYSUPDATE" --definitions="$S/definitions" update)
+    # Only a different certificate installed: refused
+    mkdir -p "$VOA_DIR"
+    cp "$S/other.crt" "$VOA_DIR/test-72-other-certificate.pem"
+    (! "$SYSUPDATE" --definitions="$S/definitions" update)
+    [[ ! -e "$S/target/signed-v1.bin" ]]
+    # The right certificate in a different VOA context: refused
+    mkdir -p "/run/voa/$VOA_OS/manifest/default/x509"
+    cp "$S/good.crt" "/run/voa/$VOA_OS/manifest/default/x509/test-72-good-certificate.pem"
+    (! "$SYSUPDATE" --definitions="$S/definitions" update)
+    [[ ! -e "$S/target/signed-v1.bin" ]]
+    rm -r "/run/voa/$VOA_OS/manifest/default"
+    # The right certificate installed too, but masked: refused
+    cp "$S/good.crt" "$VOA_DIR/test-72-good-certificate.pem"
+    mkdir -p "/etc/voa/$VOA_OS/manifest/sysupdate/x509"
+    ln -s /dev/null "/etc/voa/$VOA_OS/manifest/sysupdate/x509/test-72-good-certificate.pem"
+    (! "$SYSUPDATE" --definitions="$S/definitions" update)
+    [[ ! -e "$S/target/signed-v1.bin" ]]
+    rm -r "/etc/voa/$VOA_OS/manifest"
+    # Not masked anymore: works
+    "$SYSUPDATE" --definitions="$S/definitions" update
+    cmp "$S/payload/signed-v1.bin" "$S/target/signed-v1.bin"
+    # systemd-manifest can check against the same certificates
+    systemd-manifest verify --voa-context=sysupdate --field=size,hash "$S/payload" "$S/Uapi16Manifest"
+    (! systemd-manifest verify --field=size,hash "$S/payload" "$S/Uapi16Manifest")
+    # An unsigned manifest is refused, unless verification is turned off
+    rm "$S/target/signed-v1.bin"
+    mv "$S/unsigned.transfer" "$S/definitions/signed.transfer"
+    (! "$SYSUPDATE" --definitions="$S/definitions" update)
+    [[ ! -e "$S/target/signed-v1.bin" ]]
+    "$SYSUPDATE" --definitions="$S/definitions" --verify=no update
+    cmp "$S/payload/signed-v1.bin" "$S/target/signed-v1.bin"
+    rm -r "/run/voa/$VOA_OS/manifest"
+fi
+
+# The download tools decode strictly with the declared algorithm if one is passed to them
+PULL=/usr/lib/systemd/systemd-pull
+IMPORT=/usr/lib/systemd/systemd-import
+"$PULL" raw --direct --verify=no --compression=gzip "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-gzip.bin"
+cmp "$WORKDIR/uapi16/remote-v1.bin" "$WORKDIR/uapi16/pull-gzip.bin"
+"$PULL" raw --direct --verify=no --compression=auto "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-auto.bin"
+cmp "$WORKDIR/uapi16/remote-v1.bin" "$WORKDIR/uapi16/pull-auto.bin"
+"$PULL" raw --direct --verify=no --compression=none "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-none.bin"
+cmp "$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-none.bin"
+(! "$PULL" raw --direct --verify=no --compression=xz "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-xz.bin")
+(! "$PULL" raw --direct --verify=no --compression=foobar "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-foobar.bin")
+"$IMPORT" raw --direct --compression=gzip - "$WORKDIR/uapi16/import-gzip.bin" <"$WORKDIR/uapi16/remote/remote-v1.bin.gz"
+cmp "$WORKDIR/uapi16/remote-v1.bin" "$WORKDIR/uapi16/import-gzip.bin"
+(! "$IMPORT" raw --direct --compression=xz - "$WORKDIR/uapi16/import-xz.bin" <"$WORKDIR/uapi16/remote/remote-v1.bin.gz")
+
+# … and optionally verify the decoded data
+"$PULL" raw --direct --verify=no --compression=gzip --verify-decoded="$(sha256_of "$WORKDIR/uapi16/remote-v1.bin")" \
+        "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-decoded.bin"
+cmp "$WORKDIR/uapi16/remote-v1.bin" "$WORKDIR/uapi16/pull-decoded.bin"
+(! "$PULL" raw --direct --verify=no --compression=gzip --verify-decoded="$(sha256_of "$WORKDIR/uapi16/alt-v1.bin")" \
+        "file://$WORKDIR/uapi16/remote/remote-v1.bin.gz" "$WORKDIR/uapi16/pull-decoded-bad.bin")
+"$IMPORT" raw --direct --compression=gzip --verify-decoded="$(sha256_of "$WORKDIR/uapi16/remote-v1.bin")" \
+        - "$WORKDIR/uapi16/import-decoded.bin" <"$WORKDIR/uapi16/remote/remote-v1.bin.gz"
+cmp "$WORKDIR/uapi16/remote-v1.bin" "$WORKDIR/uapi16/import-decoded.bin"
+(! "$IMPORT" raw --direct --compression=gzip --verify-decoded="$(sha256_of "$WORKDIR/uapi16/alt-v1.bin")" \
+        - "$WORKDIR/uapi16/import-decoded-bad.bin" <"$WORKDIR/uapi16/remote/remote-v1.bin.gz")
+(! "$IMPORT" raw --direct --verify-decoded=foobar - "$WORKDIR/uapi16/import-decoded-invalid.bin" <"$WORKDIR/uapi16/remote-v1.bin")
+
+rm -f "$CONFIGDIR"/01-uapi16-*.transfer
+rm -rf "$WORKDIR/uapi16"
+
+# Check MatchXAttr=: instances restricted to other systems via "user.uapi.match_…" extended attributes are
+# ignored, both when listed in UAPI.16 manifests and when found on disk, and the extended attributes listed
+# in the manifest are applied to the installed instance.
+XM="$WORKDIR/xattr-match"
+rm -rf "$XM"
+mkdir -p "$XM/definitions" "$XM/definitions-all" "$XM/definitions-target" "$XM/payload/blobs" "$XM/manifest" "$XM/target"
+for v in 1 2 3; do
+    echo "xattr match payload v$v" >"$XM/payload/blobs/xm-v$v.bin"
+done
+XM_MID="$(cat /etc/machine-id)"
+XM_OSID="$(. /etc/os-release; echo "$ID")"
+XM_OTHER=0123456789abcdef0123456789abcdef
+xm_object() {
+    local v="${1:?}" xattrs=""
+
+    [[ -n "${2:-}" ]] && xattrs=",\"extendedAttributes\":{\"user\":{$2}}"
+    printf '\036{"name":"xm-v%s.bin","size":%s,"sha256":"%s","contents":[{"file":"blobs/xm-v%s.bin"}]%s}\n' \
+        "$v" "$(stat -c %s "$XM/payload/blobs/xm-v$v.bin")" "$(sha256_of "$XM/payload/blobs/xm-v$v.bin")" "$v" "$xattrs"
+}
+{
+    # Extended attributes may only be listed if the manifest declares the "user-xattr" feature
+    printf '\036{"mediaType":"application/vnd.uapi.16.manifest","features":["sha256","size","user-xattr"]}\n'
+    # Not restricted in any way
+    xm_object 1
+    # Restricted to two machines, one of which is us, and to our OS. Also carries an unrelated attribute.
+    xm_object 2 "$(printf '"uapi.match_machine_id":{"base64":"%s"},"uapi.match_os_id":{"text":"%s"},"foo":{"text":"bar"}' \
+        "$(printf '%s\0%s\0' "$XM_OTHER" "$XM_MID" | base64 -w0)" "$XM_OSID")"
+    # Restricted to some other machine
+    xm_object 3 "$(printf '"uapi.match_machine_id":{"text":"%s"}' "$XM_OTHER")"
+    printf '\036{"mediaType":"application/vnd.uapi.16.trailer"}\n'
+} >"$XM/manifest/Uapi16Manifest"
+for d in definitions definitions-all definitions-target; do
+    cat >"$XM/$d/xm.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$XM/payload
+ManifestFormat=uapi16
+ManifestPath=file://$XM/manifest/Uapi16Manifest
+MatchPattern=xm-@v.bin
+
+[Target]
+Type=regular-file
+Path=$XM/target
+MatchPattern=xm-@v.bin
+InstancesMax=1
+EOF
+done
+# MatchXAttr= is enabled by default in the [Source] section, turn it off for "definitions-all"
+cat >>"$XM/definitions-all/xm.transfer" <<EOF
+
+[Source]
+MatchXAttr=no
+EOF
+cat >>"$XM/definitions-target/xm.transfer" <<EOF
+
+[Target]
+MatchXAttr=yes
+EOF
+[[ $("$SYSUPDATE" --definitions="$XM/definitions-all" --verify=no --json=short list | jq -cr '.all') == '["v3","v2","v1"]' ]]
+[[ $("$SYSUPDATE" --definitions="$XM/definitions" --verify=no --json=short list | jq -cr '.all') == '["v2","v1"]' ]]
+"$SYSUPDATE" --definitions="$XM/definitions" --verify=no update
+cmp "$XM/payload/blobs/xm-v2.bin" "$XM/target/xm-v2.bin"
+[[ ! -e "$XM/target/xm-v3.bin" ]]
+# The extended attributes from the manifest have been applied
+[[ "$(getfattr --absolute-names --only-values -n user.foo "$XM/target/xm-v2.bin")" == bar ]]
+[[ "$(getfattr --absolute-names --only-values -n user.uapi.match_os_id "$XM/target/xm-v2.bin")" == "$XM_OSID" ]]
+cmp <(getfattr --absolute-names --only-values -n user.uapi.match_machine_id "$XM/target/xm-v2.bin") <(printf '%s\0%s\0' "$XM_OTHER" "$XM_MID")
+# Installed instances are only filtered if MatchXAttr= is enabled in the [Target] section too (it is off by
+# default there): an installed instance restricted to some other machine is then neither listed nor vacuumed
+echo foreign >"$XM/target/xm-v4.bin"
+setfattr -n user.uapi.match_machine_id -v "$XM_OTHER" "$XM/target/xm-v4.bin"
+[[ $("$SYSUPDATE" --definitions="$XM/definitions-all" --verify=no --offline --json=short list | jq -cr '.all') == '["v4","v2"]' ]]
+[[ $("$SYSUPDATE" --definitions="$XM/definitions" --verify=no --offline --json=short list | jq -cr '.all') == '["v4","v2"]' ]]
+[[ $("$SYSUPDATE" --definitions="$XM/definitions-target" --verify=no --offline --json=short list | jq -cr '.all') == '["v2"]' ]]
+"$SYSUPDATE" --definitions="$XM/definitions-target" --verify=no vacuum
+[[ -e "$XM/target/xm-v2.bin" ]]
+[[ -e "$XM/target/xm-v4.bin" ]]
+rm -rf "$XM"
 
 # Check that malformed manifest hashes are rejected without aborting.
 rm -rf "$WORKDIR/malformed-manifest"
@@ -1468,29 +2007,51 @@ test_zero_fill_partition() {
     local ptype_name="${3:?}"       # matching partition type identifier for MatchPartitionType=
     local setting="${4}"            # explicit PartitionZeroFill= line, or empty to test the default
     local expect_zeroed="${5:?}"    # whether the tail of the partition is expected to be zeroed out
+    local in_use="${6:-no}"
     local sigdir="$WORKDIR/zerofill-source"
     local defdir="$WORKDIR/zerofill-defs"
     local backing="$WORKDIR/zerofill-disk.raw"
+    local backing_size=4M
+    local -a losetup_args=() lock=()
     local blockdev source_path
 
     rm -rf "$sigdir" "$defdir" "$backing"
     mkdir -p "$sigdir" "$defdir"
-    truncate -s 4M "$backing"
+    if [[ "$in_use" == yes ]]; then
+        backing_size=16M
+        losetup_args+=(--partscan)
+    fi
+    truncate -s "$backing_size" "$backing"
 
     if [[ -e /dev/loop-control ]]; then
-        blockdev="$(losetup --find --show "$backing")"
+        blockdev="$(losetup --find --show "${losetup_args[@]}" "$backing")"
         ZEROFILL_LOOP="$blockdev"
+        # Take the udev lock on the block device while repartitioning, so that udev doesn't probe the
+        # partitions of the previous sfdisk invocation while the next one asks the kernel to re-read the
+        # partition table, which would fail with EBUSY then.
+        lock=(udevadm lock --timeout=30 --device="$blockdev")
     else
         blockdev="$backing"
     fi
 
-    sfdisk "$blockdev" <<EOF
+    "${lock[@]}" sfdisk "$blockdev" <<EOF
 label: gpt
 unit: sectors
 
 size=64, type=$ptype_uuid, name=_empty
 size=64, type=$ptype_uuid, name=_empty
 EOF
+
+    if [[ "$in_use" == yes ]]; then
+        "${lock[@]}" sfdisk --append "$blockdev" <<EOF
+size=16384, type=0fc63daf-8483-4772-8e79-3d69d8477de4, name=mounted
+EOF
+        udevadm wait --timeout=30 --settle "${blockdev}p3"
+        mkfs.ext4 -q "${blockdev}p3"
+        mkdir -p "$WORKDIR/zerofill-mount"
+        mount -o ro "${blockdev}p3" "$WORKDIR/zerofill-mount"
+        ZEROFILL_MOUNT="$WORKDIR/zerofill-mount"
+    fi
 
     if [[ "$source_type" == "url-file" ]]; then
         source_path="file://$sigdir"
@@ -1543,16 +2104,19 @@ EOF
     # v3 and v4 must have replaced v1 and v2
     (! sfdisk --json "$blockdev" | jq -e '.partitiontable.partitions[] | select(.name == "sig-v1" or .name == "sig-v2")' >/dev/null)
 
-    # And the partition table itself (including the backup GPT at the end of the device, right after the last
-    # slot) must be intact
+    # And the partition table itself (including the backup GPT at the end of the device) must be intact
     sfdisk --verify "$blockdev"
 
+    if [[ "$ZEROFILL_MOUNT" != "" ]]; then
+        umount "$ZEROFILL_MOUNT"
+        ZEROFILL_MOUNT=
+    fi
     if [[ "$ZEROFILL_LOOP" != "" ]]; then
         losetup --detach "$ZEROFILL_LOOP"
         ZEROFILL_LOOP=
     fi
 
-    rm -rf "$sigdir" "$defdir" "$backing"
+    rm -rf "$sigdir" "$defdir" "$backing" "$WORKDIR/zerofill-mount"
 }
 
 test_zero_fill() {
@@ -1575,6 +2139,23 @@ test_zero_fill() {
     test_zero_fill_partition regular-file "$generic_uuid" linux-generic "" 0
     test_zero_fill_partition regular-file "$generic_uuid" linux-generic "PartitionZeroFill=yes" 1
     test_zero_fill_partition url-file "$generic_uuid" linux-generic "PartitionZeroFill=yes" 1
+
+    # A mounted partition prevents BLKZEROOUT from claiming the disk and invalidating dirty pages.
+    # Updating other partitions must still work: https://github.com/systemd/systemd/issues/44317
+    if [[ -e /dev/loop-control ]]; then
+        test_zero_fill_partition regular-file "$vsig_uuid" root-x86-64-verity-sig "" 1 yes
+        test_zero_fill_partition url-file "$vsig_uuid" root-x86-64-verity-sig "" 1 yes
+    else
+        echo "Skipping zero-fill tests with a mounted partition: no loopback device support."
+    fi
+}
+
+gpg_has_working_merge_only() {
+    # Older gpg accepts embedded keys missing from the keyring despite merge-only with --auto-key-import.
+    # Fixed in 2.4.8 and 2.5.5.
+    systemd-analyze compare-versions "$1" ge 2.4.8 &&
+        { systemd-analyze compare-versions "$1" lt 2.5 ||
+          systemd-analyze compare-versions "$1" ge 2.5.5; }
 }
 
 test_signature_verification() {
@@ -1583,13 +2164,10 @@ test_signature_verification() {
         return 0
     fi
 
-    # Checking for --auto-key-import is not enough because the merge-only/import-clean guarantee we rely on
-    # only works correctly with gpg 2.4
-    local gpg_version gpg_rest
+    local gpg_version
     gpg_version="$(gpg --version | sed -n '1p' | awk '{print $NF}')"
-    gpg_rest="${gpg_version#*.}"
-    if [ "${gpg_version%%.*}" -lt 2 ] || { [ "${gpg_version%%.*}" -eq 2 ] && [ "${gpg_rest%%.*}" -lt 4 ]; }; then
-        echo "gpg $gpg_version too old (need >= 2.4), skipping signature verification test"
+    if ! gpg_has_working_merge_only "$gpg_version"; then
+        echo "gpg $gpg_version has broken merge-only support, skipping signature verification test"
         return 0
     fi
 
@@ -1702,11 +2280,10 @@ test_signature_keyring_overlay() (
         exit 0
     fi
 
-    local gpg_version gpg_rest
+    local gpg_version
     gpg_version="$(gpg --version | sed -n '1p' | awk '{print $NF}')"
-    gpg_rest="${gpg_version#*.}"
-    if [ "${gpg_version%%.*}" -lt 2 ] || { [ "${gpg_version%%.*}" -eq 2 ] && [ "${gpg_rest%%.*}" -lt 4 ]; }; then
-        echo "gpg $gpg_version too old (need >= 2.4), skipping signature overlay test"
+    if ! gpg_has_working_merge_only "$gpg_version"; then
+        echo "gpg $gpg_version has broken merge-only support, skipping signature overlay test"
         exit 0
     fi
 
@@ -2514,6 +3091,524 @@ compfeat_source v3
 "$SYSUPDATE" --component-all --verify=no update
 test -f "$CF/target-compx/compx-v3.bin"
 test ! -e "$CF/target-compy/compy-v3.bin"
+
+# ---------------------------------------------------------------------------
+# MaxVersion= in transfers, MinVersion=/MaxVersion=/ProtectVersion= in components
+# ---------------------------------------------------------------------------
+compfeat_reset
+compfeat_source v1
+compfeat_source v2
+compfeat_source v3
+mkdir -p /run/sysupdate.compx.d /run/sysupdate.compy.d /run/sysupdate.compz.d
+compfeat_transfer /run/sysupdate.compx.d/01-compx.transfer compx "$CF/target-compx"
+compfeat_transfer /run/sysupdate.compy.d/01-compy.transfer compy "$CF/target-compy"
+compfeat_transfer /run/sysupdate.compz.d/01-compz.transfer compz "$CF/target-compz"
+
+# compx is capped at v2 by its transfer definition, compy by its component file.
+sed -i '1i [Transfer]\nMaxVersion=v2\n' /run/sysupdate.compx.d/01-compx.transfer
+cat >/run/sysupdate.compy.component <<EOF
+[Component]
+MaxVersion=v2
+EOF
+# compz requires at least v2 and protects v2 from vacuuming, via its component file.
+cat >/run/sysupdate.compz.component <<EOF
+[Component]
+MinVersion=v2
+ProtectVersion=v2
+EOF
+
+for c in compx compy; do
+    # v3 is too new: listed and marked as such, never the candidate, refused when requested explicitly.
+    "$SYSUPDATE" --component="$c" --verify=no list | grep -E "v3 .*available\+too-new" >/dev/null
+    "$SYSUPDATE" --component="$c" --verify=no list | grep -E "v2 .*candidate" >/dev/null
+    "$SYSUPDATE" --component="$c" --verify=no --json=short list v3 | jq -e '.tooNew == true and .newest == true' >/dev/null
+    "$SYSUPDATE" --component="$c" --verify=no --json=short list v2 | jq -e '.tooNew == false' >/dev/null
+    "$SYSUPDATE" --component="$c" --verify=no --json=short check-new | grep -F '{"available":"v2"}' >/dev/null
+    (! "$SYSUPDATE" --component="$c" --verify=no update v3) |& grep -F "newer than permitted" >/dev/null
+    "$SYSUPDATE" --component="$c" --verify=no update
+    test -f "$CF/target-$c/$c-v2.bin"
+    test ! -e "$CF/target-$c/$c-v3.bin"
+    "$SYSUPDATE" --component="$c" --verify=no list | grep -E "v2 .*current" >/dev/null
+    # check-new fails when there is nothing to update to, hence don't pipe it
+    if output="$("$SYSUPDATE" --component="$c" --verify=no --json=short check-new)"; then
+        exit 1
+    fi
+    [[ "$output" == '{"available":null}' ]]
+done
+
+# compz: v1 is obsolete due to the component-level MinVersion=.
+"$SYSUPDATE" --component=compz --verify=no list | grep -E "v1 .*available\+obsolete" >/dev/null
+(! "$SYSUPDATE" --component=compz --verify=no update v1) |& grep -F "is obsolete" >/dev/null
+"$SYSUPDATE" --component=compz --verify=no update v2
+"$SYSUPDATE" --component=compz --verify=no update v3
+compfeat_source v4
+"$SYSUPDATE" --component=compz --verify=no update
+# v2 is protected via the component file, hence v3 had to make room for v4 instead (InstancesMax=2).
+test -f "$CF/target-compz/compz-v2.bin"
+test ! -e "$CF/target-compz/compz-v3.bin"
+test -f "$CF/target-compz/compz-v4.bin"
+
+# The component metadata (including the new settings) is exposed via the JSON output and Varlink.
+"$SYSUPDATE" --json=short components | jq -e '.details[] | select(.name == "compy") | .maxVersion == "v2" and .enabled == true and .suggested == false' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.details[] | select(.name == "compz") | .minVersion == "v2" and .protectVersion == ["v2"] and (has("maxVersion") | not)' >/dev/null
+varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '[.targets[] | select(.id.class == "component") | .id.name] == ["compx", "compy", "compz"]' >/dev/null
+varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '.targets[] | select(.id.name == "compz") | .minVersion == "v2" and .protectVersion == ["v2"] and .enabled == true' >/dev/null
+varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '[.targets[] | select(.id.class != "component") | has("enabled")] | any | not' >/dev/null
+
+# ---------------------------------------------------------------------------
+# Component providers: io.systemd.SysUpdate.Provider
+# ---------------------------------------------------------------------------
+# Component definitions may also be acquired from services that bind a Varlink socket into
+# /run/systemd/sysupdate/provider/. We run two such providers via socket activation (plus a third one that
+# runs unprivileged, which is fine), all backed by a tiny Python implementation serving a JSON fixture.
+compfeat_reset
+compfeat_source v1
+compfeat_source v2
+compfeat_source v3
+for v in v1 v2 v3; do
+    for n in pcomp extra shared bonly cunpriv; do
+        echo "$n-$v-$RANDOM" >"$CF/source/$n-$v.bin"
+    done
+done
+mkdir -p "$CF/target-pcomp" "$CF/target-shared" "$CF/target-bonly" "$CF/target-cunpriv"
+
+PROVIDER_DIR=/run/systemd/sysupdate/provider
+mkdir -p "$PROVIDER_DIR"
+
+FAKE_PROVIDER=/usr/lib/systemd/tests/integration-tests/TEST-72-SYSUPDATE/TEST-72-SYSUPDATE.units/fake-sysupdate-provider.py
+
+# Emit a regular-file transfer definition in JSON form, the equivalent of compfeat_transfer().
+provider_transfer() {
+    local id="${1:?}" pat="${2:?}" tgt="${3:?}" feature="${4:-}"
+    local features=""
+    if [[ -n "$feature" ]]; then
+        features=", \"features\": [\"$feature\"]"
+    fi
+    printf '{"id": "%s"%s, "source": {"type": "regular_file", "path": "%s", "matchPattern": ["%s-@v.bin"]}, "target": {"type": "regular_file", "path": "%s", "matchPattern": ["%s-@v.bin"], "instancesMax": 2}}' \
+           "$id" "$features" "$CF/source" "$pat" "$tgt" "$pat"
+}
+
+# Provider A: pcomp (capped at v2, with a disabled optional feature), shared, and compx (which also exists
+# in the file system, and must hence be taken from there).
+cat >"$WORKDIR/provider-a.json" <<EOF
+{
+  "targets": [
+    {"id": {"class": "component", "name": "pcomp"}, "description": "Provided component", "enabled": true, "suggested": true, "maxVersion": "v2"},
+    {"id": {"class": "component", "name": "shared"}, "description": "From provider A"},
+    {"id": {"class": "component", "name": "compx"}, "description": "From provider A"}
+  ],
+  "definitions": {
+    "pcomp": {
+      "target": {"id": {"class": "component", "name": "pcomp"}, "description": "Provided component", "enabled": true, "suggested": true, "maxVersion": "v2"},
+      "features": [{"id": "extra", "description": "Extra feature", "enabled": false}],
+      "transfers": [$(provider_transfer 01-main pcomp "$CF/target-pcomp"), $(provider_transfer 02-extra extra "$CF/target-pcomp" extra)]
+    },
+    "shared": {
+      "target": {"id": {"class": "component", "name": "shared"}, "description": "From provider A"},
+      "features": [],
+      "transfers": [$(provider_transfer 01-shared shared "$CF/target-shared")]
+    },
+    "compx": {
+      "target": {"id": {"class": "component", "name": "compx"}, "description": "From provider A"},
+      "features": [],
+      "transfers": [$(provider_transfer 01-compx compx "$CF/target-compx")]
+    }
+  }
+}
+EOF
+# Provider B: shared (loses against A, whose socket name sorts first) and bonly.
+cat >"$WORKDIR/provider-b.json" <<EOF
+{
+  "targets": [
+    {"id": {"class": "component", "name": "shared"}, "description": "From provider B"},
+    {"id": {"class": "component", "name": "bonly"}}
+  ],
+  "definitions": {
+    "shared": {
+      "target": {"id": {"class": "component", "name": "shared"}, "description": "From provider B"},
+      "features": [],
+      "transfers": [$(provider_transfer 01-shared shared "$CF/target-shared")]
+    },
+    "bonly": {
+      "target": {"id": {"class": "component", "name": "bonly"}},
+      "features": [],
+      "transfers": [$(provider_transfer 01-bonly bonly "$CF/target-bonly")]
+    }
+  }
+}
+EOF
+# Provider C: runs unprivileged, and just contributes one more component.
+cat >"$WORKDIR/provider-c.json" <<EOF
+{
+  "targets": [{"id": {"class": "component", "name": "cunpriv"}}],
+  "definitions": {
+    "cunpriv": {"target": {"id": {"class": "component", "name": "cunpriv"}}, "features": [], "transfers": [$(provider_transfer 01-cunpriv cunpriv "$CF/target-cunpriv")]}
+  }
+}
+EOF
+
+for p in a b; do
+    cat >"/run/systemd/system/test-sysupdate-provider-$p.socket" <<EOF
+[Socket]
+ListenStream=$PROVIDER_DIR/io.test.Provider${p^^}
+Accept=yes
+EOF
+    cat >"/run/systemd/system/test-sysupdate-provider-$p@.service" <<EOF
+[Service]
+ExecStart=$FAKE_PROVIDER $WORKDIR/provider-$p.json
+StandardInput=socket
+StandardOutput=socket
+EOF
+done
+systemctl daemon-reload
+systemctl start test-sysupdate-provider-a.socket test-sysupdate-provider-b.socket
+
+# The unprivileged provider listens elsewhere, root symlinks its socket into the directory.
+mkdir -p /tmp/test-sysupdate-provider-c
+install -m 0644 "$WORKDIR/provider-c.json" /tmp/test-sysupdate-provider-c/fixture.json
+chmod 0777 /tmp/test-sysupdate-provider-c
+systemd-run --unit=test-sysupdate-provider-c --uid=nobody \
+    "$FAKE_PROVIDER" /tmp/test-sysupdate-provider-c/fixture.json /tmp/test-sysupdate-provider-c/sock
+timeout 10 bash -c 'until test -S /tmp/test-sysupdate-provider-c/sock; do sleep .1; done'
+ln -s /tmp/test-sysupdate-provider-c/sock "$PROVIDER_DIR/io.test.ProviderC"
+
+# compx exists in the file system as well; that definition must win over provider A's.
+mkdir -p /run/sysupdate.compx.d
+compfeat_transfer /run/sysupdate.compx.d/01-compx.transfer compx "$CF/target-compx"
+cat >/run/sysupdate.compx.component <<EOF
+[Component]
+Description=From the file system
+EOF
+
+# The component list is the union of file system and providers.
+"$SYSUPDATE" --json=short components | jq -e '.components == ["bonly", "compx", "cunpriv", "pcomp", "shared"]' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.providers == {"pcomp": "io.test.ProviderA", "shared": "io.test.ProviderA", "bonly": "io.test.ProviderB", "cunpriv": "io.test.ProviderC"}' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.details[] | select(.name == "compx") | .description == "From the file system"' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.details[] | select(.name == "shared") | .description == "From provider A"' >/dev/null
+"$SYSUPDATE" --json=short components | jq -e '.details[] | select(.name == "pcomp") | .maxVersion == "v2" and .suggested == true' >/dev/null
+"$SYSUPDATE" --no-legend components | grep -F "Provided component" >/dev/null
+varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '.targets | map(.id.name) | index("pcomp") != null and index("bonly") != null and index("cunpriv") != null' >/dev/null
+varlinkctl call "$VARLINK_SOCKET" io.systemd.SysUpdate.ListTargets | jq -e '.targets[] | select(.id.name == "pcomp") | .maxVersion == "v2" and .suggested == true' >/dev/null
+
+# Providers are only consulted when operating on the host.
+"$SYSUPDATE" --root=/ --json=short components | jq -e '.components == ["compx"] and (has("providers") | not)' >/dev/null
+
+# An existing but empty directory in the file system defines nothing, hence the provider's definition is
+# still used for the component.
+mkdir -p /etc/sysupdate.bonly.d
+"$SYSUPDATE" --json=short components | jq -e '.components == ["bonly", "compx", "cunpriv", "pcomp", "shared"] and .providers.bonly == "io.test.ProviderB"' >/dev/null
+"$SYSUPDATE" --component=bonly --verify=no list | grep -E "v3 .*candidate" >/dev/null
+rmdir /etc/sysupdate.bonly.d
+# A component file on its own is a definition in the file system though, and hence masks the provider's.
+echo "[Component]" >/run/sysupdate.bonly.component
+"$SYSUPDATE" --json=short components | jq -e '.components == ["bonly", "compx", "cunpriv", "pcomp", "shared"] and (.providers | has("bonly") | not)' >/dev/null
+(! "$SYSUPDATE" --component=bonly --verify=no list) |& grep -F "No transfer definitions" >/dev/null
+rm -f /run/sysupdate.bonly.component
+
+# The provider-supplied definition is used like one from the file system, including MaxVersion= and
+# optional features.
+"$SYSUPDATE" --component=pcomp --verify=no list | grep -E "v3 .*available\+too-new" >/dev/null
+"$SYSUPDATE" --component=pcomp features | grep -F "Extra feature" >/dev/null
+"$SYSUPDATE" --component=pcomp --verify=no update
+test -f "$CF/target-pcomp/pcomp-v2.bin"
+test ! -e "$CF/target-pcomp/pcomp-v3.bin"
+test ! -e "$CF/target-pcomp/extra-v2.bin"   # feature disabled
+"$SYSUPDATE" --component=shared --verify=no update
+test -f "$CF/target-shared/shared-v3.bin"
+
+# The enablement state of provider-backed components and their features lives with the provider.
+(! "$SYSUPDATE" enable-component pcomp) |& grep -F "cannot change its enablement state" >/dev/null
+(! "$SYSUPDATE" --component=pcomp enable-feature extra) |& grep -F "cannot change the enablement state" >/dev/null
+test ! -e "$(feat_enable_dropin_comp pcomp extra)"
+# ... while in the "all" modes they are skipped, and the file system components are still handled.
+"$SYSUPDATE" --component-all disable-component
+assert_dropin "$(comp_enable_dropin compx)" no
+test ! -e "$(comp_enable_dropin pcomp)"
+"$SYSUPDATE" --component-all enable-component
+"$SYSUPDATE" --component-all enable-feature --feature-all
+
+# update --component-all covers provider-backed components too, including the unprivileged provider's.
+"$SYSUPDATE" --component-all --verify=no update
+test -f "$CF/target-bonly/bonly-v3.bin"
+test -f "$CF/target-compx/compx-v3.bin"
+test -f "$CF/target-cunpriv/cunpriv-v3.bin"
+
+if [[ -x "$SYSUPDATED" && -x "$UPDATECTL" ]]; then
+    systemctl start systemd-sysupdated
+    "$UPDATECTL" list | grep -F "pcomp" >/dev/null
+fi
+
+# A stale socket nobody listens on only makes the outcome uncertain for components it might have claimed,
+# i.e. if it sorts before the provider that answered.
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$PROVIDER_DIR/io.test.ProviderZ"
+"$SYSUPDATE" --component=pcomp --verify=no list | grep -E "v3 .*available\+too-new" >/dev/null
+mv "$PROVIDER_DIR/io.test.ProviderZ" "$PROVIDER_DIR/io.test.Provider0"
+(! "$SYSUPDATE" --component=pcomp --verify=no list) |& grep -F "not all component providers answered" >/dev/null
+rm "$PROVIDER_DIR/io.test.Provider0"
+
+# A provider that fails to answer must not make its components look removed: cleanup must leave the
+# installed files alone (and fail), and only proceed once the provider answers again.
+installdb_count_pcomp() { find /var/lib/systemd/sysupdate/installdb.pcomp -mindepth 1 -maxdepth 1 -type l 2>/dev/null | wc -l; }
+[[ "$(installdb_count_pcomp)" -ge 1 ]]
+mv "$WORKDIR/provider-a.json" "$WORKDIR/provider-a.json.bak"   # makes the service die without replying
+(! "$SYSUPDATE" cleanup --component-all)
+test -f "$CF/target-pcomp/pcomp-v2.bin"
+[[ "$(installdb_count_pcomp)" -ge 1 ]]
+(! "$SYSUPDATE" --component=pcomp --verify=no update)
+(! "$SYSUPDATE" --component-all --verify=no --cleanup=yes update)
+test -f "$CF/target-pcomp/pcomp-v2.bin"
+mv "$WORKDIR/provider-a.json.bak" "$WORKDIR/provider-a.json"
+"$SYSUPDATE" cleanup --component-all
+test -f "$CF/target-pcomp/pcomp-v2.bin"
+# Once the provider properly denies knowing the component, cleanup removes what's left of it.
+jq 'del(.targets[] | select(.id.name == "pcomp")) | del(.definitions.pcomp)' "$WORKDIR/provider-a.json" >"$WORKDIR/provider-a.json.new"
+mv "$WORKDIR/provider-a.json.new" "$WORKDIR/provider-a.json"
+"$SYSUPDATE" --json=short components | jq -e '.components == ["bonly", "compx", "cunpriv", "shared"]' >/dev/null
+"$SYSUPDATE" cleanup --component-all
+test ! -e "$CF/target-pcomp/pcomp-v2.bin"
+[[ "$(installdb_count_pcomp)" -eq 0 ]]
+
+systemctl stop test-sysupdate-provider-a.socket test-sysupdate-provider-b.socket test-sysupdate-provider-c.service
+rm -f /run/systemd/system/test-sysupdate-provider-{a,b}.socket /run/systemd/system/test-sysupdate-provider-{a,b}@.service
+systemctl daemon-reload
+rm -rf "$PROVIDER_DIR" /tmp/test-sysupdate-provider-c /run/sysupdate.compx.component
+rm -f "$WORKDIR"/provider-*.json
+
+# ---------------------------------------------------------------------------
+# Resource providers: provider:[socket]/resource URLs and io.systemd.ResourceProvider
+# ---------------------------------------------------------------------------
+# systemd-pull (and hence systemd-sysupdate) can acquire resources from a local Varlink service instead
+# of a web server. We run one such service, serving files from a directory, via socket activation.
+RES="$WORKDIR/resources"
+RES_SOCK=/run/test-sysupdate-resource-provider
+rm -rf "$RES"
+mkdir -p "$RES/pool"
+
+FAKE_RESOURCE_PROVIDER=/usr/lib/systemd/tests/integration-tests/TEST-72-SYSUPDATE/TEST-72-SYSUPDATE.units/fake-resource-provider.py
+
+cat >/run/systemd/system/test-sysupdate-resource-provider.socket <<EOF
+[Socket]
+ListenStream=$RES_SOCK
+Accept=yes
+EOF
+cat >/run/systemd/system/test-sysupdate-resource-provider@.service <<EOF
+[Service]
+ExecStart=$FAKE_RESOURCE_PROVIDER $RES
+StandardInput=socket
+StandardOutput=socket
+EOF
+systemctl daemon-reload
+systemctl start test-sysupdate-resource-provider.socket
+
+dd if=/dev/urandom of="$RES/blob.raw" bs=1024 count=64 status=none
+BLOB_HASH="$(sha256sum "$RES/blob.raw" | cut -d' ' -f1)"
+PULL=/usr/lib/systemd/systemd-pull
+
+# systemd-pull acquires resources via the provider, with and without checksum verification.
+"$PULL" raw --direct --verify=no "provider:[$RES_SOCK]/blob.raw" "$WORKDIR/blob-out.raw"
+cmp "$RES/blob.raw" "$WORKDIR/blob-out.raw"
+rm -f "$WORKDIR/blob-out.raw"
+"$PULL" raw --direct --verify="$BLOB_HASH" "provider:[$RES_SOCK]/blob.raw" "$WORKDIR/blob-out.raw"
+cmp "$RES/blob.raw" "$WORKDIR/blob-out.raw"
+rm -f "$WORKDIR/blob-out.raw"
+(! "$PULL" raw --direct --verify=0000000000000000000000000000000000000000000000000000000000000000 "provider:[$RES_SOCK]/blob.raw" "$WORKDIR/blob-out.raw")
+rm -f "$WORKDIR/blob-out.raw"
+# Unknown resources and truncated transfers are detected.
+(! "$PULL" raw --direct --verify=no "provider:[$RES_SOCK]/nope.raw" "$WORKDIR/blob-out.raw") |& grep -F "does not exist" >/dev/null
+(! "$PULL" raw --direct --verify=no "provider:[$RES_SOCK]/trunc/blob.raw" "$WORKDIR/blob-out.raw") |& grep -F "truncated" >/dev/null
+rm -f "$WORKDIR/blob-out.raw"
+# A manifest is fetched and written to stdout like from a web server, and a .sha256/SHA256SUMS lookup works.
+(cd "$RES" && sha256sum blob.raw >SHA256SUMS)
+[[ "$("$PULL" raw --direct --verify=no "provider:[$RES_SOCK]/SHA256SUMS" - 2>/dev/null)" == "$(cat "$RES/SHA256SUMS")" ]]
+"$PULL" raw --direct --verify=checksum "provider:[$RES_SOCK]/blob.raw" "$WORKDIR/blob-out.raw"
+cmp "$RES/blob.raw" "$WORKDIR/blob-out.raw"
+rm -f "$WORKDIR/blob-out.raw"
+
+# A sysupdate transfer whose source lives with the provider: the manifest and the payloads are fetched
+# from it, and verified against the manifest like with a web server.
+for v in v1 v2 v3; do
+    dd if=/dev/urandom of="$RES/pool/res-$v.bin" bs=1024 count=4 status=none
+done
+(cd "$RES/pool" && sha256sum -- *.bin >SHA256SUMS)
+echo corrupted >>"$RES/pool/res-v3.bin"   # no longer matches the manifest
+RPDEFS="$WORKDIR/rp-defs"
+RPTARGET="$WORKDIR/rp-target"
+rm -rf "$RPDEFS" "$RPTARGET"
+mkdir -p "$RPDEFS" "$RPTARGET"
+cat >"$RPDEFS/01-res.transfer" <<EOF
+[Transfer]
+Verify=no
+
+[Source]
+Type=url-file
+Path=provider:[$RES_SOCK]/pool
+MatchPattern=res-@v.bin
+
+[Target]
+Type=regular-file
+Path=$RPTARGET
+MatchPattern=res-@v.bin
+InstancesMax=2
+EOF
+"$SYSUPDATE" --definitions="$RPDEFS" list | grep -E "v3 .*candidate" >/dev/null
+"$SYSUPDATE" --definitions="$RPDEFS" list | grep -E "v1 .*available" >/dev/null
+# The corrupted payload is rejected...
+(! "$SYSUPDATE" --definitions="$RPDEFS" update v3)
+test ! -e "$RPTARGET/res-v3.bin"
+rm -f "$RES/pool/res-v3.bin"
+(cd "$RES/pool" && sha256sum -- *.bin >SHA256SUMS)
+# ... while an intact one is installed.
+"$SYSUPDATE" --definitions="$RPDEFS" update v2
+cmp "$RES/pool/res-v2.bin" "$RPTARGET/res-v2.bin"
+"$SYSUPDATE" --definitions="$RPDEFS" list | grep -E "v2 .*installed|v2 .*current" >/dev/null
+# provider: URLs are only valid for URL sources.
+cat >"$RPDEFS/02-bad.transfer" <<EOF
+[Source]
+Type=regular-file
+Path=provider:[$RES_SOCK]/pool
+MatchPattern=res-@v.bin
+
+[Target]
+Type=regular-file
+Path=$RPTARGET
+MatchPattern=res-@v.bin
+EOF
+(! "$SYSUPDATE" --definitions="$RPDEFS" list)
+rm -f "$RPDEFS/02-bad.transfer"
+
+# The same URLs work through systemd-importd, i.e. via importctl.
+if command -v importctl >/dev/null; then
+    rm -rf /var/lib/confexts/rptest-raw.raw /var/lib/confexts/rptest-tar
+    importctl pull-raw --verify=no --class=confext "provider:[$RES_SOCK]/blob.raw" rptest-raw
+    cmp "$RES/blob.raw" /var/lib/confexts/rptest-raw.raw
+    tar czf "$RES/tree.tar.gz" -C "$RES" pool
+    importctl pull-tar --verify=no --class=confext "provider:[$RES_SOCK]/tree.tar.gz" rptest-tar
+    cmp "$RES/pool/res-v1.bin" /var/lib/confexts/rptest-tar/pool/res-v1.bin
+    (! importctl pull-raw --verify=no --class=confext "provider:[$RES_SOCK]/nope.raw" rptest-nope)
+    test ! -e /var/lib/confexts/rptest-nope.raw
+    rm -rf /var/lib/confexts/rptest-raw.raw /var/lib/confexts/rptest-tar "$RES/tree.tar.gz"
+fi
+
+# With Verify=yes (the default) the provider must also serve the detached signature of the manifest.
+provider_resources_signed() {
+    if ! command -v gpg >/dev/null; then
+        echo "gpg not available, skipping signed resource provider test"
+        return 0
+    fi
+    local gpg_version gpg_rest
+    gpg_version="$(gpg --version | sed -n '1p' | awk '{print $NF}')"
+    gpg_rest="${gpg_version#*.}"
+    if [ "${gpg_version%%.*}" -lt 2 ] || { [ "${gpg_version%%.*}" -eq 2 ] && [ "${gpg_rest%%.*}" -lt 4 ]; }; then
+        echo "gpg $gpg_version too old (need >= 2.4), skipping signed resource provider test"
+        return 0
+    fi
+
+    local gpghome="$WORKDIR/rp-gpghome" keyring="$WORKDIR/rp-keyring"
+    RPTEST_GPGHOME="$gpghome"
+    mkdir -p "$gpghome"
+    chmod 700 "$gpghome"
+    GNUPGHOME="$gpghome" gpg --batch --pinentry-mode loopback --passphrase '' \
+        --quick-gen-key 'Resource Provider Test Key <rp@example.com>' rsa2048 cert,sign never
+    GNUPGHOME="$gpghome" gpg --export --output "$keyring"
+
+    # Without a signature the update must be refused...
+    sed -i '/^Verify=no$/d' "$RPDEFS/01-res.transfer"
+    rm -f "$RES/pool/SHA256SUMS.gpg"
+    dd if=/dev/urandom of="$RES/pool/res-v4.bin" bs=1024 count=4 status=none
+    (cd "$RES/pool" && sha256sum -- *.bin >SHA256SUMS)
+    (! SYSTEMD_OPENPGP_KEYRING="$keyring" "$SYSUPDATE" --definitions="$RPDEFS" update)
+    test ! -e "$RPTARGET/res-v4.bin"
+
+    # ... and accepted once the provider serves a valid one.
+    GNUPGHOME="$gpghome" gpg --batch --pinentry-mode loopback --passphrase '' \
+        --detach-sign --include-key-block --yes \
+        --output "$RES/pool/SHA256SUMS.gpg" "$RES/pool/SHA256SUMS"
+    SYSTEMD_OPENPGP_KEYRING="$keyring" "$SYSUPDATE" --definitions="$RPDEFS" update
+    cmp "$RES/pool/res-v4.bin" "$RPTARGET/res-v4.bin"
+
+    # A signed manifest served via ManifestPath= from a different location, under a different name, is
+    # verified with the detached signature next to it, named after it
+    local mp="$WORKDIR/rp-manifest-path"
+    mkdir -p "$mp/manifests" "$mp/definitions" "$mp/target"
+    cp "$RES/pool/SHA256SUMS" "$mp/manifests/res.sha256sums"
+    cp "$RES/pool/SHA256SUMS.gpg" "$mp/manifests/res.sha256sums.gpg"
+    cat >"$mp/definitions/01-mp.transfer" <<EOF
+[Source]
+Type=url-file
+Path=file://$RES/pool
+ManifestPath=file://$mp/manifests/res.sha256sums
+MatchPattern=res-@v.bin
+
+[Target]
+Type=regular-file
+Path=$mp/target
+MatchPattern=res-@v.bin
+InstancesMax=2
+EOF
+    SYSTEMD_OPENPGP_KEYRING="$keyring" "$SYSUPDATE" --definitions="$mp/definitions" update
+    cmp "$RES/pool/res-v4.bin" "$mp/target/res-v4.bin"
+    # ... with an .asc signature as fallback
+    rm -r "$mp/target"
+    mkdir "$mp/target"
+    mv "$mp/manifests/res.sha256sums.gpg" "$mp/manifests/res.sha256sums.asc"
+    SYSTEMD_OPENPGP_KEYRING="$keyring" "$SYSUPDATE" --definitions="$mp/definitions" update
+    cmp "$RES/pool/res-v4.bin" "$mp/target/res-v4.bin"
+    # ... and refused if the signature named after the manifest is missing, even if there's a
+    # SHA256SUMS.gpg next to it
+    rm -r "$mp/target"
+    mkdir "$mp/target"
+    mv "$mp/manifests/res.sha256sums.asc" "$mp/manifests/SHA256SUMS.gpg"
+    (! SYSTEMD_OPENPGP_KEYRING="$keyring" "$SYSUPDATE" --definitions="$mp/definitions" update)
+    test ! -e "$mp/target/res-v4.bin"
+    rm -rf "$mp"
+
+    gpgconf --homedir "$gpghome" --kill all 2>/dev/null || :
+    RPTEST_GPGHOME=""
+}
+provider_resources_signed
+
+# Finally, a component provider whose transfers point at the resource provider, so that both the definition
+# and the payloads come from local services.
+mkdir -p "$PROVIDER_DIR" "$CF/target-rcomp"
+cat >"$WORKDIR/provider-d.json" <<EOF
+{
+  "targets": [{"id": {"class": "component", "name": "rcomp"}, "description": "Component with provider-served resources"}],
+  "definitions": {
+    "rcomp": {
+      "target": {"id": {"class": "component", "name": "rcomp"}, "description": "Component with provider-served resources"},
+      "features": [],
+      "transfers": [{"id": "01-res", "verify": false,
+                     "source": {"type": "url_file", "path": "provider:[$RES_SOCK]/pool", "matchPattern": ["res-@v.bin"]},
+                     "target": {"type": "regular_file", "path": "$CF/target-rcomp", "matchPattern": ["res-@v.bin"], "instancesMax": 2}}]
+    }
+  }
+}
+EOF
+cat >/run/systemd/system/test-sysupdate-provider-d.socket <<EOF
+[Socket]
+ListenStream=$PROVIDER_DIR/io.test.ProviderD
+Accept=yes
+EOF
+cat >/run/systemd/system/test-sysupdate-provider-d@.service <<EOF
+[Service]
+ExecStart=$FAKE_PROVIDER $WORKDIR/provider-d.json
+StandardInput=socket
+StandardOutput=socket
+EOF
+systemctl daemon-reload
+systemctl start test-sysupdate-provider-d.socket
+
+"$SYSUPDATE" --json=short components | jq -e '.providers == {"rcomp": "io.test.ProviderD"}' >/dev/null
+"$SYSUPDATE" --component=rcomp update
+newest="$(printf '%s\n' "$RES/pool"/res-*.bin | sort -V | tail -n1)"
+cmp "$newest" "$CF/target-rcomp/$(basename "$newest")"
+
+systemctl stop test-sysupdate-provider-d.socket test-sysupdate-resource-provider.socket
+rm -f /run/systemd/system/test-sysupdate-provider-d.socket /run/systemd/system/test-sysupdate-provider-d@.service \
+      /run/systemd/system/test-sysupdate-resource-provider.socket /run/systemd/system/test-sysupdate-resource-provider@.service
+systemctl daemon-reload
+rm -rf "$PROVIDER_DIR" "$RES" "$RPDEFS" "$RPTARGET" "$WORKDIR/rp-gpghome" "$WORKDIR/rp-keyring"
+rm -f "$WORKDIR/provider-d.json"
 
 compfeat_cleanup
 restore_machine_info

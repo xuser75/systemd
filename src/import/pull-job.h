@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 
+#include "compress.h"
+#include "import-common.h"
 #include "pull-forward.h"
 
 typedef enum PullJobState {
@@ -35,9 +37,26 @@ typedef struct PullJob {
         PullJobProgress on_progress;
         PullJobNotFound on_not_found;
 
-        CurlGlue *glue;
+        sd_event *event;
+        CurlGlue *glue; /* May be NULL if the URL is transported via a resource provider rather than curl */
         CurlSlot *slot;
         struct curl_slist *request_header;
+        struct curl_slist *request_header_effective; /* The above, plus per-request fields, as passed to curl */
+
+        /* Additional HTTP header fields (as name/value pairs) to send, but only to the origin they are
+         * intended for. We follow HTTP redirects ourselves, so that we can leave them out when redirected
+         * elsewhere. */
+        char **http_headers;
+        char *http_headers_origin;
+
+        /* The URL we have been redirected to (if any), and how often */
+        char *redirect_url;
+        unsigned n_redirects;
+
+        /* For provider:[…]/… URLs, which are transported via a Varlink connection instead of curl */
+        sd_varlink *provider_link;
+        int provider_fd;
+        sd_event_source *provider_source;
 
         char *etag;
         char **old_etags;
@@ -47,6 +66,18 @@ typedef struct PullJob {
         uint64_t written_compressed;
         uint64_t written_uncompressed;
         uint64_t offset;
+
+        /* The range of the decoded data to write out (anything before and after it is dropped), and the
+         * number of decoded bytes seen so far, including the dropped ones */
+        uint64_t source_offset;
+        uint64_t source_size;
+        uint64_t decoded_total;
+
+        /* Whether we may ask an HTTP server for just the source range (i.e. if the data is not encoded and
+         * the download needs not be verified as a whole), whether we did, and whether the server complied */
+        bool allow_range_request;
+        bool range_requested;
+        bool range_applied;
 
         uint64_t uncompressed_max;
         uint64_t compressed_max;
@@ -62,6 +93,7 @@ typedef struct PullJob {
         usec_t mtime;
         char *content_type;
 
+        Compression compression; /* the algorithm to decompress with, or _COMPRESSION_INVALID to detect it from the data */
         Compressor *compress;
 
         unsigned progress_percent;
@@ -71,8 +103,18 @@ typedef struct PullJob {
         bool calc_checksum;
         EVP_MD_CTX *checksum_ctx;
 
+        /* For checksum jobs: the file name of the download to verify, to derive the names of alternative
+         * checksum files to try from */
+        char *main_filename;
+
+        /* For UAPI.16 manifest jobs: the certificates to verify the inline signature with */
+        X509 **uapi16_certificates;
+        size_t n_uapi16_certificates;
+
         struct iovec checksum;
         struct iovec expected_checksum;
+
+        ImportDigest decoded_digest; /* digest of the decoded data, to verify if enabled */
 
         bool sync;
         bool force_memory;
@@ -81,7 +123,7 @@ typedef struct PullJob {
         char *authentication_challenge;
 } PullJob;
 
-int pull_job_new(PullJob **ret, const char *url, CurlGlue *glue, void *userdata);
+int pull_job_new(PullJob **ret, const char *url, sd_event *event, CurlGlue *glue, void *userdata);
 PullJob* pull_job_unref(PullJob *job);
 
 int pull_job_begin(PullJob *j);
@@ -91,6 +133,7 @@ void pull_job_close_disk_fd(PullJob *j);
 int pull_job_add_request_header(PullJob *j, const char *hdr);
 int pull_job_set_accept(PullJob *j, char * const *l);
 int pull_job_set_bearer_token(PullJob *j, const char *token);
+int pull_job_set_http_headers(PullJob *j, char * const *headers, const char *origin_url);
 
 int pull_job_restart(PullJob *j, const char *new_url);
 

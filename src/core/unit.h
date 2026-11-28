@@ -249,6 +249,7 @@ typedef struct Unit {
 
         char *description;
         char **documentation;
+        char **tags;
 
         /* The SELinux context used for checking access to this unit read off the unit file at load time (do
          * not confuse with the selinux_context field in ExecContext which is the SELinux context we'll set
@@ -823,11 +824,11 @@ static inline Hashmap* unit_get_dependencies(Unit *u, UnitDependency d) {
 }
 
 static inline Unit* UNIT_TRIGGER(Unit *u) {
-        return unit_has_dependency(u, UNIT_ATOM_TRIGGERS, NULL);
+        return unit_has_dependency(u, UNIT_ATOM_TRIGGERS, /* other= */ NULL);
 }
 
 static inline Unit* UNIT_GET_SLICE(const Unit *u) {
-        return unit_has_dependency(u, UNIT_ATOM_IN_SLICE, NULL);
+        return unit_has_dependency(u, UNIT_ATOM_IN_SLICE, /* other= */ NULL);
 }
 
 Unit* unit_new(Manager *m, size_t size);
@@ -1003,7 +1004,7 @@ bool unit_is_bound_by_inactive(Unit *u, Unit **ret_culprit);
 PidRef* unit_control_pid(Unit *u);
 PidRef* unit_main_pid_full(Unit *u, bool *ret_is_alien);
 static inline PidRef* unit_main_pid(Unit *u) {
-        return unit_main_pid_full(u, NULL);
+        return unit_main_pid_full(u, /* ret_is_alien= */ NULL);
 }
 
 void unit_warn_if_dir_nonempty(Unit *u, const char* where);
@@ -1114,6 +1115,15 @@ int unit_queue_job_check_and_mangle_type(Unit *u, JobType *type, bool reload_if_
 
 int parse_unit_marker(const char *marker, unsigned *settings, unsigned *mask);
 unsigned unit_normalize_markers(unsigned existing_markers, unsigned new_markers);
+
+typedef struct UnitPolkitDetails {
+        const Unit *unit;
+        const char *id;
+        const char *verb;
+        const char *message;
+} UnitPolkitDetails;
+
+int unit_polkit_details(const UnitPolkitDetails *details, char ***ret);
 
 /* Trying to log with too many fields is going to fail. We need at least also MESSAGE=,
  * but we generally log a few extra in most cases. So let's reserve 10. Anything

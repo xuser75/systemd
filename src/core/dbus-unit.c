@@ -23,6 +23,7 @@
 #include "log.h"
 #include "manager.h"
 #include "namespace-util.h"
+#include "object-tags.h"
 #include "path-util.h"
 #include "pidref.h"
 #include "process-util.h"
@@ -412,7 +413,7 @@ int bus_unit_method_start_generic(
         else
                 verb = job_type_to_string(job_type);
 
-        if (sd_bus_message_is_method_call(message, NULL, "StartUnitWithFlags")) {
+        if (sd_bus_message_is_method_call(message, /* interface= */ NULL, "StartUnitWithFlags")) {
                 uint64_t input_flags = 0;
 
                 r = sd_bus_message_read(message, "t", &input_flags);
@@ -425,12 +426,12 @@ int bus_unit_method_start_generic(
                                                           input_flags);
         }
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        verb,
-                        polkit_message_for_job[job_type],
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = verb,
+                .message = polkit_message_for_job[job_type],
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -440,31 +441,31 @@ int bus_unit_method_start_generic(
 }
 
 static int bus_unit_method_start(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_START, false, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_START, /* reload_if_possible= */ false, reterr_error);
 }
 
 static int bus_unit_method_stop(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_STOP, false, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_STOP, /* reload_if_possible= */ false, reterr_error);
 }
 
 static int bus_unit_method_reload(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_RELOAD, false, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_RELOAD, /* reload_if_possible= */ false, reterr_error);
 }
 
 static int bus_unit_method_restart(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_RESTART, false, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_RESTART, /* reload_if_possible= */ false, reterr_error);
 }
 
 static int bus_unit_method_try_restart(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_TRY_RESTART, false, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_TRY_RESTART, /* reload_if_possible= */ false, reterr_error);
 }
 
 static int bus_unit_method_reload_or_restart(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_RESTART, true, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_RESTART, /* reload_if_possible= */ true, reterr_error);
 }
 
 static int bus_unit_method_reload_or_try_restart(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
-        return bus_unit_method_start_generic(message, userdata, JOB_TRY_RESTART, true, reterr_error);
+        return bus_unit_method_start_generic(message, userdata, JOB_TRY_RESTART, /* reload_if_possible= */ true, reterr_error);
 }
 
 int bus_unit_parse_job_type(
@@ -532,12 +533,12 @@ int bus_unit_method_enqueue_job(sd_bus_message *message, void *userdata, sd_bus_
         if (r < 0)
                 return r;
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        jtype,
-                        polkit_message_for_job[type],
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = jtype,
+                .message = polkit_message_for_job[type],
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -588,12 +589,12 @@ int bus_unit_method_kill(sd_bus_message *message, void *userdata, sd_bus_error *
                 return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS,
                                          "Value parameter only accepted for realtime signals (SIGRTMIN…SIGRTMAX), refusing for signal SIG%s.", signal_to_string(signo));
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        "kill",
-                        N_("Authentication is required to send a UNIX signal to the processes of '$(unit)'."),
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = "kill",
+                .message = N_("Authentication is required to send a UNIX signal to the processes of '$(unit)'."),
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -603,7 +604,7 @@ int bus_unit_method_kill(sd_bus_message *message, void *userdata, sd_bus_error *
         if (r < 0)
                 return r;
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_kill_subgroup(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -641,12 +642,12 @@ int bus_unit_method_kill_subgroup(sd_bus_message *message, void *userdata, sd_bu
         if (!SIGNAL_VALID(signo))
                 return sd_bus_error_set(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Signal number out of range.");
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        "kill-subgroup",
-                        N_("Authentication is required to send a UNIX signal to the processes of subgroup of '$(unit)'."),
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = "kill-subgroup",
+                .message = N_("Authentication is required to send a UNIX signal to the processes of subgroup of '$(unit)'."),
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -656,7 +657,7 @@ int bus_unit_method_kill_subgroup(sd_bus_message *message, void *userdata, sd_bu
         if (r < 0)
                 return r;
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_reset_failed(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -669,12 +670,12 @@ int bus_unit_method_reset_failed(sd_bus_message *message, void *userdata, sd_bus
         if (r < 0)
                 return r;
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        "reset-failed",
-                        N_("Authentication is required to reset the \"failed\" state of '$(unit)'."),
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = "reset-failed",
+                .message = N_("Authentication is required to reset the \"failed\" state of '$(unit)'."),
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -682,7 +683,7 @@ int bus_unit_method_reset_failed(sd_bus_message *message, void *userdata, sd_bus
 
         unit_reset_failed(u);
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_set_properties(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -699,22 +700,22 @@ int bus_unit_method_set_properties(sd_bus_message *message, void *userdata, sd_b
         if (r < 0)
                 return r;
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        "set-property",
-                        N_("Authentication is required to set properties on '$(unit)'."),
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = "set-property",
+                .message = N_("Authentication is required to set properties on '$(unit)'."),
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
                 return 1; /* No authorization for now, but the async polkit stuff will call us again when it has it */
 
-        r = bus_unit_set_properties(u, message, runtime ? UNIT_RUNTIME : UNIT_PERSISTENT, true, reterr_error);
+        r = bus_unit_set_properties(u, message, runtime ? UNIT_RUNTIME : UNIT_PERSISTENT, /* commit= */ true, reterr_error);
         if (r < 0)
                 return r;
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_ref(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -727,12 +728,11 @@ int bus_unit_method_ref(sd_bus_message *message, void *userdata, sd_bus_error *r
         if (r < 0)
                 return r;
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        "ref",
-                        /* polkit_message= */ NULL,
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = "ref",
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -742,7 +742,7 @@ int bus_unit_method_ref(sd_bus_message *message, void *userdata, sd_bus_error *r
         if (r < 0)
                 return r;
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_unref(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -757,7 +757,7 @@ int bus_unit_method_unref(sd_bus_message *message, void *userdata, sd_bus_error 
         if (r < 0)
                 return r;
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_clean(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -796,12 +796,12 @@ int bus_unit_method_clean(sd_bus_message *message, void *userdata, sd_bus_error 
         if (r < 0)
                 return r;
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        "clean",
-                        N_("Authentication is required to delete files and directories associated with '$(unit)'."),
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = "clean",
+                .message = N_("Authentication is required to delete files and directories associated with '$(unit)'."),
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -817,7 +817,7 @@ int bus_unit_method_clean(sd_bus_message *message, void *userdata, sd_bus_error 
         if (r < 0)
                 return r;
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 static int bus_unit_method_freezer_generic(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error, FreezerAction action) {
@@ -833,12 +833,12 @@ static int bus_unit_method_freezer_generic(sd_bus_message *message, void *userda
         if (r < 0)
                 return r;
 
-        r = bus_verify_manage_units_async_full(
-                        u,
-                        perm,
-                        N_("Authentication is required to freeze or thaw the processes of '$(unit)' unit."),
-                        message,
-                        reterr_error);
+        const UnitPolkitDetails details = {
+                .unit = u,
+                .verb = perm,
+                .message = N_("Authentication is required to freeze or thaw the processes of '$(unit)' unit."),
+        };
+        r = bus_verify_manage_units_async(u->manager, message, &details, reterr_error);
         if (r < 0)
                 return r;
         if (r == 0)
@@ -861,14 +861,14 @@ static int bus_unit_method_freezer_generic(sd_bus_message *message, void *userda
         bool reply_now = r == 0;
 
         if (u->pending_freezer_invocation) {
-                bus_unit_send_pending_freezer_message(u, true);
+                bus_unit_send_pending_freezer_message(u, /* canceled= */ true);
                 assert(!u->pending_freezer_invocation);
         }
 
         u->pending_freezer_invocation = sd_bus_message_ref(message);
 
         if (reply_now) {
-                r = bus_unit_send_pending_freezer_message(u, false);
+                r = bus_unit_send_pending_freezer_message(u, /* canceled= */ false);
                 if (r < 0)
                         return r;
         }
@@ -959,6 +959,7 @@ const sd_bus_vtable bus_unit_vtable[] = {
         SD_BUS_PROPERTY("WantsMountsFor", "as", property_get_mounts_for, offsetof(Unit, mounts_for[UNIT_MOUNT_WANTS]), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("Documentation", "as", NULL, offsetof(Unit, documentation), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("Description", "s", property_get_description, 0, SD_BUS_VTABLE_PROPERTY_CONST),
+        SD_BUS_PROPERTY("Tags", "as", NULL, offsetof(Unit, tags), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("AccessSELinuxContext", "s", NULL, offsetof(Unit, access_selinux_context), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("LoadState", "s", property_get_load_state, offsetof(Unit, load_state), SD_BUS_VTABLE_PROPERTY_CONST),
         SD_BUS_PROPERTY("ActiveState", "s", property_get_active_state, 0, SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
@@ -1180,7 +1181,7 @@ static int property_get_memory_accounting(
         assert(bus);
         assert(reply);
 
-        assert_se((metric = cgroup_memory_accounting_metric_from_string(property)) >= 0);
+        metric = ASSERT_SE_NONNEG(cgroup_memory_accounting_metric_from_string(property));
         (void) unit_get_memory_accounting(u, metric, &sz);
         return sd_bus_message_append(reply, "t", sz);
 }
@@ -1477,7 +1478,7 @@ int bus_unit_method_get_processes(sd_bus_message *message, void *userdata, sd_bu
         if (r < 0)
                 return r;
 
-        pids = set_new(NULL);
+        pids = set_new(/* hash_ops= */ NULL);
         if (!pids)
                 return -ENOMEM;
 
@@ -1535,7 +1536,7 @@ static int property_get_ip_counter(
         assert(reply);
         assert(property);
 
-        assert_se((metric = cgroup_ip_accounting_metric_from_string(property)) >= 0);
+        metric = ASSERT_SE_NONNEG(cgroup_ip_accounting_metric_from_string(property));
         (void) unit_get_ip_accounting(u, metric, &value);
         return sd_bus_message_append(reply, "t", value);
 }
@@ -1557,7 +1558,7 @@ static int property_get_io_counter(
         assert(reply);
         assert(property);
 
-        assert_se((metric = cgroup_io_accounting_metric_from_string(property)) >= 0);
+        metric = ASSERT_SE_NONNEG(cgroup_io_accounting_metric_from_string(property));
         (void) unit_get_io_accounting(u, metric, &value);
         return sd_bus_message_append(reply, "t", value);
 }
@@ -1579,7 +1580,7 @@ static int property_get_effective_limit(
         assert(reply);
         assert(property);
 
-        assert_se((type = cgroup_effective_limit_type_from_string(property)) >= 0);
+        type = ASSERT_SE_NONNEG(cgroup_effective_limit_type_from_string(property));
         (void) unit_get_effective_limit(u, type, &value);
         return sd_bus_message_append(reply, "t", value);
 }
@@ -1701,7 +1702,7 @@ int bus_unit_method_attach_processes(sd_bus_message *message, void *userdata, sd
         if (r < 0)
                 return sd_bus_error_set_errnof(reterr_error, r, "Failed to attach processes to control group: %m");
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 int bus_unit_method_remove_subgroup(sd_bus_message *message, void *userdata, sd_bus_error *reterr_error) {
@@ -1754,7 +1755,7 @@ int bus_unit_method_remove_subgroup(sd_bus_message *message, void *userdata, sd_
         if (r < 0)
                 return sd_bus_error_set_errnof(reterr_error, r, "Failed to remove subgroup %s: %m", path);
 
-        return sd_bus_reply_method_return(message, NULL);
+        return sd_bus_reply_method_return(message, /* types= */ NULL);
 }
 
 const sd_bus_vtable bus_unit_cgroup_vtable[] = {
@@ -1832,7 +1833,7 @@ static int send_new_signal(sd_bus *bus, void *userdata) {
         if (r < 0)
                 return r;
 
-        return sd_bus_send(bus, m, NULL);
+        return sd_bus_send(bus, m, /* ret_cookie= */ NULL);
 }
 
 static int send_changed_signal(sd_bus *bus, void *userdata) {
@@ -1853,14 +1854,14 @@ static int send_changed_signal(sd_bus *bus, void *userdata) {
         r = sd_bus_emit_properties_changed_strv(
                         bus, p,
                         unit_dbus_interface_from_type(u->type),
-                        NULL);
+                        /* names= */ NULL);
         if (r < 0)
                 return r;
 
         return sd_bus_emit_properties_changed_strv(
                         bus, p,
                         "org.freedesktop.systemd1.Unit",
-                        NULL);
+                        /* names= */ NULL);
 }
 
 void bus_unit_send_change_signal(Unit *u) {
@@ -1960,7 +1961,7 @@ static int send_removed_signal(sd_bus *bus, void *userdata) {
         if (r < 0)
                 return r;
 
-        return sd_bus_send(bus, m, NULL);
+        return sd_bus_send(bus, m, /* ret_cookie= */ NULL);
 }
 
 void bus_unit_send_removed_signal(Unit *u) {
@@ -2003,7 +2004,7 @@ int bus_unit_queue_job_one(
                 return r;
 
         if (FLAGS_SET(flags, BUS_UNIT_QUEUE_VERBOSE_REPLY)) {
-                affected = set_new(NULL);
+                affected = set_new(/* hash_ops= */ NULL);
                 if (!affected)
                         return -ENOMEM;
         }
@@ -2017,7 +2018,7 @@ int bus_unit_queue_job_one(
                 return r;
 
         /* Before we send the method reply, force out the announcement JobNew for this job */
-        bus_job_send_pending_change_signal(j, true);
+        bus_job_send_pending_change_signal(j, /* including_new= */ true);
 
         job_path = job_dbus_path(j);
         if (!job_path)
@@ -2178,6 +2179,13 @@ static int bus_unit_set_live_property(
                         return sd_bus_error_set(reterr_error, BUS_ERROR_BAD_UNIT_SETTING, "Bad marker syntax.");
 
                 if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
+                        /* If the unit is not active or activating, setting needs-restart should be noop. */
+                        if (FLAGS_SET(settings, 1u << UNIT_MARKER_NEEDS_RESTART) &&
+                            !UNIT_IS_ACTIVE_OR_ACTIVATING(unit_active_state(u))) {
+                                log_unit_debug(u, "Ignoring needs-restart marker: unit is not active.");
+                                settings &= ~(1u << UNIT_MARKER_NEEDS_RESTART);
+                        }
+
                         if (some_absolute)
                                 mask = UINT_MAX;
                         u->markers = unit_normalize_markers((u->markers & ~mask), settings);
@@ -2418,10 +2426,10 @@ static int bus_unit_set_transient_property(
                 return bus_set_transient_collect_mode(u, name, &u->collect_mode, message, flags, reterr_error);
 
         if (streq(name, "Conditions"))
-                return bus_set_transient_conditions(u, name, &u->conditions, true, message, flags, reterr_error);
+                return bus_set_transient_conditions(u, name, &u->conditions, /* is_condition= */ true, message, flags, reterr_error);
 
         if (streq(name, "Asserts"))
-                return bus_set_transient_conditions(u, name, &u->asserts, false, message, flags, reterr_error);
+                return bus_set_transient_conditions(u, name, &u->asserts, /* is_condition= */ false, message, flags, reterr_error);
 
         if (streq(name, "Documentation")) {
                 _cleanup_strv_free_ char **l = NULL;
@@ -2451,6 +2459,38 @@ static int bus_unit_set_transient_property(
                 return 1;
         }
 
+        if (streq(name, "Tags")) {
+                _cleanup_strv_free_ char **add_tags = NULL;
+                r = sd_bus_message_read_strv(message, &add_tags);
+                if (r < 0)
+                        return r;
+
+                STRV_FOREACH(tag, add_tags)
+                        if (!object_tag_is_valid(*tag))
+                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Invalid tag in %s: %s", name, *tag);
+
+                if (!strv_isempty(add_tags)) {
+                        _cleanup_strv_free_ char **tags = NULL;
+                        r = object_tags_edit(u->tags, add_tags, /* remove= */ NULL, &tags);
+                        if (r == -E2BIG)
+                                return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Too many tags in %s", name);
+                        if (r < 0)
+                                return r;
+
+                        if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
+                                strv_free_and_replace(u->tags, tags);
+
+                                STRV_FOREACH(tag, add_tags)
+                                        unit_write_settingf(u, flags, name, "%s=%s", name, *tag);
+                        }
+                } else if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
+                        u->tags = strv_free(u->tags);
+                        unit_write_settingf(u, flags, name, "%s=", name);
+                }
+
+                return 1;
+        }
+
         if (streq(name, "Slice")) {
                 Unit *slice;
                 const char *s;
@@ -2472,7 +2512,7 @@ static int bus_unit_set_transient_property(
                 /* Note that we do not dispatch the load queue here yet, as we don't want our own transient unit to be
                  * loaded while we are still setting it up. Or in other words, we use manager_load_unit_prepare()
                  * instead of manager_load_unit() on purpose, here. */
-                r = manager_load_unit_prepare(u->manager, s, NULL, reterr_error, &slice);
+                r = manager_load_unit_prepare(u->manager, s, /* path= */ NULL, reterr_error, &slice);
                 if (r < 0)
                         return r;
 
@@ -2511,8 +2551,10 @@ static int bus_unit_set_transient_property(
 
                         if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
                                 r = unit_add_mounts_for(u, *p, UNIT_DEPENDENCY_FILE, unit_mount_dependency_type_from_string(name));
+                                if (r == -ENOMEM)
+                                        return sd_bus_error_set_errno(reterr_error, r);
                                 if (r < 0)
-                                        return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Failed to add requested mount \"%s\": %m", *p);
+                                        return sd_bus_error_setf(reterr_error, SD_BUS_ERROR_INVALID_ARGS, "Failed to add requested mount \"%s\": %s", *p, STRERROR(r));
 
                                 unit_write_settingf(u, flags, name, "%s=%s", name, *p);
                         }
@@ -2567,7 +2609,7 @@ static int bus_unit_set_transient_property(
                         if (!UNIT_WRITE_FLAGS_NOOP(flags)) {
                                 _cleanup_free_ char *label = NULL;
 
-                                r = unit_add_dependency_by_name(u, d, other, true, UNIT_DEPENDENCY_FILE);
+                                r = unit_add_dependency_by_name(u, d, other, /* add_reference= */ true, UNIT_DEPENDENCY_FILE);
                                 if (r < 0)
                                         return r;
 
@@ -2626,7 +2668,7 @@ int bus_unit_set_properties(
                                 break;
 
                         /* Reached EOF. Let's try again, and this time for realz... */
-                        r = sd_bus_message_rewind(message, false);
+                        r = sd_bus_message_rewind(message, /* complete= */ false);
                         if (r < 0)
                                 goto error;
 
@@ -2638,7 +2680,7 @@ int bus_unit_set_properties(
                 if (r < 0)
                         goto error;
 
-                r = sd_bus_message_enter_container(message, 'v', NULL);
+                r = sd_bus_message_enter_container(message, 'v', /* contents= */ NULL);
                 if (r < 0)
                         goto error;
 
@@ -2764,6 +2806,26 @@ int bus_unit_track_add_name(Unit *u, const char *name) {
                 return r;
 
         return sd_bus_track_add_name(u->bus_track, name);
+}
+
+int bus_unit_coldplug_bus_track(Unit *u) {
+        int r = 0;
+
+        assert(u);
+
+        /* sd_bus_track_add_name() blocks until the bus daemon answers, so if the API bus isn't set up yet,
+         * keep the names around until it is, see bus_coldplug_deferred_tracks(). */
+        if (u->manager->api_bus && !u->manager->api_bus_ready)
+                return 0;
+
+        _cleanup_strv_free_ char **refs = TAKE_PTR(u->deserialized_refs);
+        if (!u->manager->api_bus)
+                return 0;
+
+        STRV_FOREACH(i, refs)
+                RET_GATHER(r, bus_unit_track_add_name(u, *i));
+
+        return r;
 }
 
 int bus_unit_track_add_sender(Unit *u, sd_bus_message *m) {

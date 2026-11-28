@@ -218,7 +218,7 @@ static int receive_portable_metadata(
                 char iov_buffer[PATH_MAX + NAME_MAX + 2 + 1]; /* One extra byte for the trailing NUL we add below. */
                 struct iovec iov = IOVEC_MAKE(iov_buffer, sizeof(iov_buffer) - 1);
 
-                ssize_t n = receive_one_fd_iov(socket_fd, &iov, 1, 0, &fd);
+                ssize_t n = receive_one_fd_iov(socket_fd, &iov, 1, /* flags= */ 0, &fd);
                 if (n == -EIO)
                         break;
                 if (n < 0)
@@ -327,7 +327,7 @@ static int extract_now(
                 if (socket_fd >= 0) {
                         struct iovec iov[] = {
                                 IOVEC_MAKE_STRING(os_release_id),
-                                IOVEC_MAKE((char *)"\0", sizeof(char)),
+                                iovec_nul_byte,
                         };
 
                         r = send_one_fd_iov_with_data_fd(socket_fd, iov, ELEMENTSOF(iov), os_release_fd);
@@ -336,7 +336,7 @@ static int extract_now(
                 }
 
                 if (ret_os_release) {
-                        os_release = portable_metadata_new(os_release_id, NULL, NULL, os_release_fd);
+                        os_release = portable_metadata_new(os_release_id, /* path= */ NULL, /* selinux_label= */ NULL, os_release_fd);
                         if (!os_release)
                                 return -ENOMEM;
 
@@ -370,7 +370,7 @@ static int extract_now(
                         continue;
                 }
 
-                r = chaseat_prefix_root(relative, image_path, &resolved);
+                r = chaseat_make_absolute(relative, image_path, &resolved);
                 if (r < 0)
                         return r;
 
@@ -398,7 +398,7 @@ static int extract_now(
                                         dirfd(d),
                                         de->d_name,
                                         CHASE_MUST_BE_REGULAR,
-                                        O_RDONLY|O_CLOEXEC,
+                                        O_RDONLY,
                                         /* ret_path= */ NULL);
                         if (fd < 0) {
                                 log_debug_errno(fd, "Failed to open unit file '%s', ignoring: %m", de->d_name);
@@ -429,7 +429,7 @@ static int extract_now(
                         if (socket_fd >= 0) {
                                 struct iovec iov[] = {
                                         IOVEC_MAKE_STRING(de->d_name),
-                                        IOVEC_MAKE((char *)"\0", sizeof(char)),
+                                        iovec_nul_byte,
                                         IOVEC_MAKE_STRING(strempty(con)),
                                 };
 
@@ -467,6 +467,7 @@ static int portable_extract_by_path(
                 const char *path,
                 bool path_is_extension,
                 bool relax_extension_release_check,
+                bool pin_protection,
                 char **matches,
                 const ImagePolicy *image_policy,
                 PortableMetadata **ret_os_release,
@@ -481,9 +482,9 @@ static int portable_extract_by_path(
 
         assert(path);
 
-        _cleanup_close_ int rfd = open(path, O_PATH|O_CLOEXEC);
+        _cleanup_close_ int rfd = xopenat(AT_FDCWD, path, O_PATH);
         if (rfd < 0)
-                return log_debug_errno(errno, "Failed to open '%s': %m", path);
+                return log_debug_errno(rfd, "Failed to open '%s': %m", path);
 
         struct stat st;
         if (fstat(rfd, &st) < 0)
@@ -556,7 +557,7 @@ static int portable_extract_by_path(
                         if (r < 0)
                                 return r;
 
-                        r = pidref_wait_for_terminate_and_check("(sd-extract)", &child, 0);
+                        r = pidref_wait_for_terminate_and_check("(sd-extract)", &child, /* flags= */ 0);
                         if (r < 0)
                                 return r;
                         if (r != EXIT_SUCCESS) {
@@ -594,6 +595,7 @@ static int portable_extract_by_path(
                         DISSECT_IMAGE_USR_NO_ROOT |
                         DISSECT_IMAGE_ADD_PARTITION_DEVICES |
                         DISSECT_IMAGE_PIN_PARTITION_DEVICES |
+                        DISSECT_IMAGE_VERITY_SHARE |
                         DISSECT_IMAGE_ALLOW_USERSPACE_VERITY;
 
                 if (path_is_extension)
@@ -632,7 +634,10 @@ static int portable_extract_by_path(
                         if (userns_fd < 0)
                                 return log_debug_errno(userns_fd, "Failed to allocate user namespace: %m");
 
-                        r = mountfsd_mount_image_fd(
+                        /* Callers only ask for a pinned policy when attaching an image. With
+                         * --pin-protection=yes, mountfsd then sets up Verity with the pinned policy, like we
+                         * do below in system scope. */
+                        r = mountfsd_mount_image_fd_full(
                                         /* vl= */ NULL,
                                         rfd,
                                         userns_fd,
@@ -640,9 +645,11 @@ static int portable_extract_by_path(
                                         image_policy,
                                         &verity,
                                         flags,
-                                        &m);
-                        if (r < 0)
-                                return r;
+                                        /* pin_image_policy= */ ret_pinned_image_policy && pin_protection,
+                                        &m,
+                                        ret_pinned_image_policy ? &pinned_image_policy : NULL);
+                        if (r >= 0 && pinned_image_policy && !pin_protection)
+                                image_policy_relax_protection(pinned_image_policy);
                 } else {
                         _cleanup_(loop_device_unrefp) LoopDevice *d = NULL;
 
@@ -685,18 +692,41 @@ static int portable_extract_by_path(
                         r = dissected_image_guess_verity_roothash(m, &verity);
                         if (r < 0)
                                 return log_debug_errno(r, "Failed to guess verity roothash for '%s': %m", path);
+
+                        /* Callers only ask for a pinned policy when attaching an image. In that case we set
+                         * up Verity with the pinned policy. If the pinned policy requires a signature that the
+                         * host doesn't trust, we refuse to attach the image, instead of failing when the
+                         * service starts. We also read the metadata through Verity this way. We don't set up
+                         * Verity when only inspecting an image, so that the admin can still inspect an image
+                         * whose signature the host doesn't trust. */
+                        if (ret_pinned_image_policy) {
+                                pinned_image_policy = image_policy_new_from_dissected(m, &verity);
+                                if (!pinned_image_policy)
+                                        return -ENOMEM;
+
+                                if (!pin_protection)
+                                        image_policy_relax_protection(pinned_image_policy);
+
+                                r = dissected_image_decrypt(
+                                                m,
+                                                /* root= */ NULL,
+                                                /* passphrase= */ NULL,
+                                                &verity,
+                                                pinned_image_policy,
+                                                flags);
+                        }
                 }
+                if (r == -EDESTADDRREQ)
+                        sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "The host doesn't trust the signature of image '%s'.", path);
+                else if (r == -ERFKILL)
+                        sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Image '%s' is not permitted by the image policy.", path);
+                if (r < 0)
+                        return log_debug_errno(r, "Failed to set up image '%s': %m", path);
 
                 if (!m->image_name) {
                         r = dissected_image_name_from_path(path, &m->image_name);
                         if (r < 0)
                                 return r;
-                }
-
-                if (ret_pinned_image_policy) {
-                        pinned_image_policy = image_policy_new_from_dissected(m, &verity);
-                        if (!pinned_image_policy)
-                                return -ENOMEM;
                 }
 
                 if (socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0, seq) < 0)
@@ -735,9 +765,9 @@ static int portable_extract_by_path(
                                 report_errno_and_exit(errno_pipe_fd[1], r);
                         }
 
-                        _cleanup_close_ int mfd = open(tmpdir, O_DIRECTORY|O_CLOEXEC);
+                        _cleanup_close_ int mfd = xopenat(AT_FDCWD, tmpdir, O_DIRECTORY);
                         if (mfd < 0) {
-                                r = log_debug_errno(errno, "Failed to open '%s': %m", tmpdir);
+                                r = log_debug_errno(mfd, "Failed to open '%s': %m", tmpdir);
                                 report_errno_and_exit(errno_pipe_fd[1], r);
                         }
 
@@ -761,7 +791,7 @@ static int portable_extract_by_path(
                 if (r < 0)
                         return r;
 
-                r = pidref_wait_for_terminate_and_check("(sd-dissect)", &child, 0);
+                r = pidref_wait_for_terminate_and_check("(sd-dissect)", &child, /* flags= */ 0);
                 if (r < 0)
                         return r;
 
@@ -801,6 +831,7 @@ static int extract_image_and_extensions(
                 char **extension_image_paths,
                 bool validate_extension,
                 bool relax_extension_release_check,
+                bool pin_protection,
                 const ImagePolicy *image_policy,
                 Image **ret_image,
                 OrderedHashmap **ret_extension_images,
@@ -812,7 +843,8 @@ static int extract_image_and_extensions(
                 ImagePolicy **ret_pinned_ext_image_policy,
                 sd_bus_error *error) {
 
-        _cleanup_free_ char *id = NULL, *id_like = NULL, *version_id = NULL, *sysext_level = NULL, *confext_level = NULL;
+        _cleanup_free_ char *id = NULL, *id_like = NULL, *version_id = NULL, *sysext_level = NULL, *confext_level = NULL,
+                        *image_id = NULL, *image_version = NULL;
         _cleanup_(image_policy_freep) ImagePolicy *pinned_root_image_policy = NULL, *pinned_ext_image_policy = NULL;
         _cleanup_(portable_metadata_unrefp) PortableMetadata *os_release = NULL;
         _cleanup_ordered_hashmap_free_ OrderedHashmap *extension_images = NULL, *extension_releases = NULL;
@@ -834,6 +866,7 @@ static int extract_image_and_extensions(
                               name_or_path,
                               pick_filter_image_any,
                               ELEMENTSOF(pick_filter_image_any),
+                              /* match_root= */ NULL,
                               PICK_ARCHITECTURE|PICK_TRIES|PICK_RESOLVE,
                               &result);
                 if (r < 0)
@@ -874,6 +907,7 @@ static int extract_image_and_extensions(
                                               *p,
                                               pick_filter_image_any,
                                               ELEMENTSOF(pick_filter_image_any),
+                                              /* match_root= */ NULL,
                                               PICK_ARCHITECTURE|PICK_TRIES|PICK_RESOLVE,
                                               &ext_result);
                                 if (r < 0)
@@ -887,7 +921,7 @@ static int extract_image_and_extensions(
                                 path = ext_result.path;
                         }
 
-                        r = image_find_harder(scope, IMAGE_PORTABLE, path, NULL, &new);
+                        r = image_find_harder(scope, IMAGE_PORTABLE, path, /* root= */ NULL, &new);
                         if (r < 0)
                                 return r;
 
@@ -903,11 +937,12 @@ static int extract_image_and_extensions(
                         image->path,
                         /* path_is_extension= */ false,
                         /* relax_extension_release_check= */ false,
+                        pin_protection,
                         matches,
                         image_policy,
                         &os_release,
                         &unit_files,
-                        &pinned_root_image_policy,
+                        ret_pinned_root_image_policy ? &pinned_root_image_policy : NULL,
                         error);
         if (r < 0)
                 return r;
@@ -925,6 +960,8 @@ static int extract_image_and_extensions(
                                 "VERSION_ID", &version_id,
                                 "SYSEXT_LEVEL", &sysext_level,
                                 "CONFEXT_LEVEL", &confext_level,
+                                "IMAGE_ID", &image_id,
+                                "IMAGE_VERSION", &image_version,
                                 "PORTABLE_PREFIXES", &prefixes,
                                 "PORTABLE_SCOPE", &portable_scope_str);
                 if (r < 0)
@@ -976,11 +1013,12 @@ static int extract_image_and_extensions(
                                 ext->path,
                                 /* path_is_extension= */ true,
                                 relax_extension_release_check,
+                                pin_protection,
                                 matches,
                                 image_policy,
                                 &extension_release_meta,
                                 &extra_unit_files,
-                                &policy,
+                                ret_pinned_ext_image_policy ? &policy : NULL,
                                 error);
                 if (r < 0)
                         return r;
@@ -1010,9 +1048,9 @@ static int extract_image_and_extensions(
                         return r;
 
                 if (validate_extension) {
-                        r = extension_release_validate(ext->path, id, id_like, version_id, sysext_level, "portable", extension_release, IMAGE_SYSEXT);
+                        r = extension_release_validate(ext->path, id, id_like, version_id, sysext_level, image_id, image_version, "portable", extension_release, IMAGE_SYSEXT);
                         if (r < 0)
-                                r = extension_release_validate(ext->path, id, id_like, version_id, confext_level, "portable", extension_release, IMAGE_CONFEXT);
+                                r = extension_release_validate(ext->path, id, id_like, version_id, confext_level, image_id, image_version, "portable", extension_release, IMAGE_CONFEXT);
 
                         if (r == 0)
                                 return sd_bus_error_set_errnof(error, ESTALE, "Image %s extension-release metadata does not match the root's", ext->path);
@@ -1086,6 +1124,7 @@ int portable_extract(
                         extension_image_paths,
                         /* validate_extension= */ false,
                         /* relax_extension_release_check= */ FLAGS_SET(flags, PORTABLE_FORCE_EXTENSION),
+                        /* pin_protection= */ false,
                         image_policy,
                         &image,
                         &extension_images,
@@ -1093,8 +1132,8 @@ int portable_extract(
                         &os_release,
                         &unit_files,
                         ret_valid_prefixes ? &valid_prefixes : NULL,
-                        /* pinned_root_image_policy= */ NULL,
-                        /* pinned_ext_image_policy= */ NULL,
+                        /* ret_pinned_root_image_policy= */ NULL,
+                        /* ret_pinned_ext_image_policy= */ NULL,
                         error);
         if (r < 0)
                 return r;
@@ -1186,7 +1225,7 @@ static int unit_file_is_active(
                 if (r < 0)
                         return r;
 
-                r = sd_bus_call(bus, m, 0, error, &reply);
+                r = sd_bus_call(bus, m, /* usec= */ 0, error, &reply);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to list units: %s", bus_error_message(error, r));
 
@@ -1574,7 +1613,7 @@ static int install_chroot_dropin(
         if (r < 0)
                 return log_debug_errno(r, "Failed to write '%s': %m", dropin);
 
-        (void) portable_changes_add(changes, n_changes, PORTABLE_WRITE, dropin, NULL);
+        (void) portable_changes_add(changes, n_changes, PORTABLE_WRITE, dropin, /* source= */ NULL);
 
         if (ret_dropin)
                 *ret_dropin = TAKE_PTR(dropin);
@@ -1694,7 +1733,7 @@ static int attach_unit_file(
                 if (errno != EEXIST)
                         return log_debug_errno(errno, "Failed to create attach directory %s: %m", where);
         } else
-                (void) portable_changes_add(changes, n_changes, PORTABLE_MKDIR, where, NULL);
+                (void) portable_changes_add(changes, n_changes, PORTABLE_MKDIR, where, /* source= */ NULL);
 
         path = path_join(where, m->name);
         if (!path)
@@ -1708,7 +1747,7 @@ static int attach_unit_file(
                 if (errno != EEXIST)
                         return log_debug_errno(errno, "Failed to create drop-in directory %s: %m", dropin_dir);
         } else
-                (void) portable_changes_add(changes, n_changes, PORTABLE_MKDIR, dropin_dir, NULL);
+                (void) portable_changes_add(changes, n_changes, PORTABLE_MKDIR, dropin_dir, /* source= */ NULL);
 
         /* We install the drop-ins first, and the actual unit file last to achieve somewhat atomic behaviour if PID 1
          * is reloaded while we are creating things here: as long as only the drop-ins exist the unit doesn't exist at
@@ -1756,7 +1795,7 @@ static int attach_unit_file(
 
                 (void) mac_selinux_create_file_prepare_label(path, m->selinux_label);
 
-                fd = open_tmpfile_linkable(path, O_WRONLY|O_CLOEXEC, &tmp);
+                fd = open_tmpfile_linkable(path, O_WRONLY, &tmp);
                 mac_selinux_create_file_clear(); /* Clear immediately in case of errors */
                 if (fd < 0)
                         return log_debug_errno(fd, "Failed to create unit file '%s': %m", path);
@@ -1828,7 +1867,10 @@ static int install_image(
          * short image names and is listed among the images. If we are operating in mixed mode, the image is
          * copied instead. */
 
-        if (image_in_search_path(scope, IMAGE_PORTABLE, NULL, image_path))
+        r = image_in_search_path(scope, IMAGE_PORTABLE, /* root= */ NULL, image_path);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to check whether '%s' is in the image search path: %m", image_path);
+        if (r > 0)
                 return 0;
 
         r = image_target_path(scope, image_path, flags, &target);
@@ -1846,9 +1888,9 @@ static int install_image(
                         if (userns_fd < 0)
                                 return log_debug_errno(userns_fd, "Failed to allocate user namespace: %m");
 
-                        _cleanup_close_ int fd = open(image_path, O_DIRECTORY|O_CLOEXEC);
+                        _cleanup_close_ int fd = xopenat(AT_FDCWD, image_path, O_DIRECTORY);
                         if (fd < 0)
-                                return log_debug_errno(errno, "Failed to open '%s': %m", image_path);
+                                return log_debug_errno(fd, "Failed to open '%s': %m", image_path);
 
                         struct stat st;
                         if (fstat(fd, &st) < 0)
@@ -2042,6 +2084,8 @@ int portable_attach(
                 PortableFlags flags,
                 PortableChange **changes,
                 size_t *n_changes,
+                PortableChange **detach_changes,
+                size_t *n_detach_changes,
                 sd_bus_error *error) {
 
         _cleanup_(image_policy_freep) ImagePolicy *pinned_root_image_policy = NULL, *pinned_ext_image_policy = NULL;
@@ -2055,6 +2099,7 @@ int portable_attach(
         int r;
 
         assert(scope < _RUNTIME_SCOPE_MAX);
+        assert(!FLAGS_SET(flags, PORTABLE_REATTACH) || (detach_changes && n_detach_changes));
 
         r = portable_profile_validate(scope, profile, error);
         if (r < 0)
@@ -2067,6 +2112,7 @@ int portable_attach(
                         extension_image_paths,
                         /* validate_extension= */ true,
                         /* relax_extension_release_check= */ FLAGS_SET(flags, PORTABLE_FORCE_EXTENSION),
+                        /* pin_protection= */ FLAGS_SET(flags, PORTABLE_PIN_PROTECTION),
                         image_policy,
                         &image,
                         &extension_images,
@@ -2120,7 +2166,7 @@ int portable_attach(
                                 strempty(extensions_joined));
         }
 
-        r = lookup_paths_init(&paths, scope, /* flags= */ 0, NULL);
+        r = lookup_paths_init(&paths, scope, /* flags= */ 0, /* root_dir= */ NULL);
         if (r < 0)
                 return r;
 
@@ -2138,6 +2184,34 @@ int portable_attach(
                         if (r > 0)
                                 return sd_bus_error_setf(error, BUS_ERROR_UNIT_EXISTS, "Unit file '%s' is active already, refusing.", item->name);
                 }
+
+        /* When reattaching, we only detach the image after the checks above. If attaching fails these
+         * checks, for example because no unit files match, the image stays attached. */
+        if (FLAGS_SET(flags, PORTABLE_REATTACH)) {
+                _cleanup_strv_free_ char **resolved_extension_paths = NULL;
+                Image *ext;
+
+                /* The caller can pass an extension by image name. portable_detach() keeps the image copies
+                 * in the search path whose path matches an extension path. An image name never matches the
+                 * path of a copy, so we pass the resolved paths. */
+                ORDERED_HASHMAP_FOREACH(ext, extension_images) {
+                        r = strv_extend(&resolved_extension_paths, ext->path);
+                        if (r < 0)
+                                return r;
+                }
+
+                r = portable_detach(
+                                scope,
+                                bus,
+                                name_or_path,
+                                resolved_extension_paths,
+                                flags,
+                                detach_changes,
+                                n_detach_changes,
+                                error);
+                if (r < 0)
+                        return r;
+        }
 
         HASHMAP_FOREACH(item, unit_files) {
                 r = attach_unit_file(
@@ -2194,7 +2268,7 @@ static int marker_matches_images(const char *marker, const char *name_or_path, c
         if (!root_and_extensions)
                 return -ENOMEM;
 
-        r = strv_extend_strv(&root_and_extensions, extension_image_paths, false);
+        r = strv_extend_strv(&root_and_extensions, extension_image_paths, /* filter_duplicates= */ false);
         if (r < 0)
                 return r;
 
@@ -2220,6 +2294,7 @@ static int marker_matches_images(const char *marker, const char *name_or_path, c
                                       *image_name_or_path,
                                       pick_filter_image_any,
                                       ELEMENTSOF(pick_filter_image_any),
+                                      /* match_root= */ NULL,
                                       PICK_ARCHITECTURE|PICK_TRIES|PICK_RESOLVE,
                                       &result);
                         if (r < 0 && r != -ENOENT)
@@ -2267,12 +2342,12 @@ static int test_chroot_dropin(
         /* We recognize unis created from portable images via the drop-in we created for them */
 
         p = strjoina(fname, ".d/20-portable.conf");
-        fd = openat(dirfd(d), p, O_RDONLY|O_CLOEXEC);
+        fd = xopenat(dirfd(d), p, O_RDONLY);
         if (fd < 0) {
-                if (errno == ENOENT)
+                if (fd == -ENOENT)
                         return 0;
 
-                return log_debug_errno(errno, "Failed to open %s/%s: %m", where, p);
+                return log_debug_errno(fd, "Failed to open %s/%s: %m", where, p);
         }
 
         r = take_fdopen_unlocked(&fd, "r", &f);
@@ -2364,7 +2439,7 @@ int portable_detach(
         assert(scope < _RUNTIME_SCOPE_MAX);
         assert(name_or_path);
 
-        r = lookup_paths_init(&paths, scope, /* flags= */ 0, NULL);
+        r = lookup_paths_init(&paths, scope, /* flags= */ 0, /* root_dir= */ NULL);
         if (r < 0)
                 return r;
 
@@ -2418,11 +2493,18 @@ int portable_detach(
                         if (r == 0)
                                 break;
 
-                        if (path_is_absolute(image) && !image_in_search_path(scope, IMAGE_PORTABLE, NULL, image)) {
-                                r = set_ensure_consume(&markers, &path_hash_ops_free, TAKE_PTR(image));
-                                if (r < 0)
-                                        return r;
-                        }
+                        if (!path_is_absolute(image))
+                                continue;
+
+                        r = image_in_search_path(scope, IMAGE_PORTABLE, /* root= */ NULL, image);
+                        if (r < 0)
+                                return log_debug_errno(r, "Failed to check whether '%s' is in the image search path: %m", image);
+                        if (r > 0)
+                                continue;
+
+                        r = set_ensure_consume(&markers, &path_hash_ops_free, TAKE_PTR(image));
+                        if (r < 0)
+                                return r;
                 }
         }
 
@@ -2438,7 +2520,7 @@ int portable_detach(
                         if (errno != ENOENT && ret >= 0)
                                 ret = -errno;
                 } else
-                        portable_changes_add_with_prefix(changes, n_changes, PORTABLE_UNLINK, where, item, NULL);
+                        portable_changes_add_with_prefix(changes, n_changes, PORTABLE_UNLINK, where, item, /* source= */ NULL);
 
                 FOREACH_STRING(suffix, ".d/10-profile.conf", ".d/20-portable.conf") {
                         _cleanup_free_ char *dropin = NULL;
@@ -2453,7 +2535,7 @@ int portable_detach(
                                 if (errno != ENOENT && ret >= 0)
                                         ret = -errno;
                         } else
-                                portable_changes_add_with_prefix(changes, n_changes, PORTABLE_UNLINK, where, dropin, NULL);
+                                portable_changes_add_with_prefix(changes, n_changes, PORTABLE_UNLINK, where, dropin, /* source= */ NULL);
                 }
 
                 md = strjoin(item, ".d");
@@ -2466,7 +2548,7 @@ int portable_detach(
                         if (errno != ENOENT && ret >= 0)
                                 ret = -errno;
                 } else
-                        portable_changes_add_with_prefix(changes, n_changes, PORTABLE_UNLINK, where, md, NULL);
+                        portable_changes_add_with_prefix(changes, n_changes, PORTABLE_UNLINK, where, md, /* source= */ NULL);
         }
 
         /* Now, also drop any image symlink or copy, for images outside of the search path */
@@ -2479,6 +2561,12 @@ int portable_detach(
                         continue;
                 }
 
+                /* A reattach by image name can pick the copy that --copy=mixed made in the search path.
+                 * portable_attach() attaches that copy again after we return. We must not remove it here. */
+                if (FLAGS_SET(flags, PORTABLE_REATTACH) &&
+                    (path_equal(target, name_or_path) || path_strv_contains(extension_image_paths, target)))
+                        continue;
+
                 r = rm_rf(target, REMOVE_ROOT | REMOVE_PHYSICAL | REMOVE_MISSING_OK | REMOVE_SYNCFS);
                 if (r < 0) {
                         log_debug_errno(r, "Can't remove image '%s': %m", target);
@@ -2486,12 +2574,12 @@ int portable_detach(
                         if (r != -ENOENT)
                                 RET_GATHER(ret, r);
                 } else
-                        portable_changes_add(changes, n_changes, PORTABLE_UNLINK, target, NULL);
+                        portable_changes_add(changes, n_changes, PORTABLE_UNLINK, target, /* source= */ NULL);
         }
 
         /* Try to remove the unit file directory, if we can */
         if (rmdir(where) >= 0)
-                portable_changes_add(changes, n_changes, PORTABLE_UNLINK, where, NULL);
+                portable_changes_add(changes, n_changes, PORTABLE_UNLINK, where, /* source= */ NULL);
 
         log_portable_verb(
                         "detached",
@@ -2538,7 +2626,7 @@ static int portable_get_state_internal(
         assert(name_or_path);
         assert(ret);
 
-        r = lookup_paths_init(&paths, scope, /* flags= */ 0, NULL);
+        r = lookup_paths_init(&paths, scope, /* flags= */ 0, /* root_dir= */ NULL);
         if (r < 0)
                 return r;
 
@@ -2579,7 +2667,7 @@ static int portable_get_state_internal(
                                 return log_debug_errno(r, "Failed to check if '%s/%s' exists: %m", where, unit_name);
                 }
 
-                r = test_chroot_dropin(d, where, unit_name, name_or_path, extension_image_paths, NULL);
+                r = test_chroot_dropin(d, where, unit_name, name_or_path, extension_image_paths, /* ret_marker= */ NULL);
                 if (r < 0)
                         return r;
                 if (r == 0)
@@ -2662,7 +2750,7 @@ int portable_get_profiles(RuntimeScope scope, char ***ret) {
         if (r < 0)
                 return r;
 
-        return conf_files_list_strv(ret, NULL, NULL, CONF_FILES_DIRECTORY|CONF_FILES_BASENAME|CONF_FILES_FILTER_MASKED, (const char* const*) dirs);
+        return conf_files_list_strv(ret, /* suffix= */ NULL, /* root= */ NULL, CONF_FILES_DIRECTORY|CONF_FILES_BASENAME|CONF_FILES_FILTER_MASKED, (const char* const*) dirs);
 }
 
 int portable_profile_validate(RuntimeScope scope, const char *profile, sd_bus_error *reterr_error) {

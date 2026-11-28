@@ -56,5 +56,4 @@ void bus_wait_for_units_set_ready_callback(
                 bus_wait_for_units_ready_callback_t callback,
                 void *userdata);
 
-int bus_wait_for_units_run(BusWaitForUnits *d);
-BusWaitForUnitsState bus_wait_for_units_state(BusWaitForUnits *d);
+int bus_wait_for_units_run(BusWaitForUnits *d, usec_t timeout_usec);

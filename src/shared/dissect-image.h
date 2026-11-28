@@ -4,6 +4,7 @@
 #include "sd-id128.h"
 
 #include "architecture.h"
+#include "ask-password-api.h"
 #include "forward.h"
 #include "gpt.h"
 #include "iovec-util.h"
@@ -38,12 +39,6 @@ typedef struct DissectedPartition {
                 .architecture = _ARCHITECTURE_INVALID,                  \
                 .mount_node_fd = -EBADF,                                \
                 .fsmount_fd = -EBADF,                                   \
-        })
-#define TAKE_PARTITION(p)                                       \
-        ({                                                      \
-                DissectedPartition *_pp = &(p), _p = *_pp;      \
-                *_pp = DISSECTED_PARTITION_NULL;                \
-                _p;                                             \
         })
 
 typedef enum DissectImageFlags {
@@ -83,6 +78,7 @@ typedef enum DissectImageFlags {
         DISSECT_IMAGE_FOREIGN_UID               = 1 << 28, /* Request a foreign UID range mapping */
         DISSECT_IMAGE_IDENTITY_UID              = 1 << 29, /* Explicitly request an identity UID range mapping */
         DISSECT_IMAGE_TPM2_UNLOCK               = 1 << 30, /* If no passphrase is supplied, try unlocking LUKS partitions via a TPM2 token enrolled in the LUKS2 header */
+        DISSECT_IMAGE_VERITY_SHARE_SAME_FILE     = 1U << 31, /* Reused Verity devices must have the same backing image file. */
 } DissectImageFlags;
 
 typedef enum PartitionTableType {
@@ -156,6 +152,8 @@ typedef struct ExtensionReleaseData {
         char *os_release_version_id;
         char *os_release_sysext_level;
         char *os_release_confext_level;
+        char *os_release_image_id;
+        char *os_release_image_version;
         char *os_release_extension_scope;
 } ExtensionReleaseData;
 
@@ -168,7 +166,7 @@ int mount_options_to_string(const MountOptions *mount_options, char **ret);
 
 int probe_filesystem_full(int fd, const char *path, uint64_t offset, uint64_t size, bool restrict_fstypes, char **ret_fstype);
 static inline int probe_filesystem(const char *path, char **ret_fstype) {
-        return probe_filesystem_full(-1, path, 0, UINT64_MAX, /* bool restrict_fstypes= */ false, ret_fstype);
+        return probe_filesystem_full(-1, path, /* offset= */ 0, UINT64_MAX, /* restrict_fstypes= */ false, ret_fstype);
 }
 
 int probe_partition_table(int fd, char **ret_pttype);
@@ -185,7 +183,7 @@ DissectedImage* dissected_image_unref(DissectedImage *m);
 DEFINE_TRIVIAL_CLEANUP_FUNC(DissectedImage*, dissected_image_unref);
 
 int dissected_image_decrypt(DissectedImage *m, const char *root, const char *passphrase, const VeritySettings *verity, const ImagePolicy *image_policy, DissectImageFlags flags);
-int dissected_image_decrypt_interactively(DissectedImage *m, const char *passphrase, const VeritySettings *verity, const ImagePolicy *image_policy, DissectImageFlags flags);
+int dissected_image_decrypt_interactively(DissectedImage *m, const char *passphrase, AskPasswordFlags ask_password_flags, const VeritySettings *verity, const ImagePolicy *image_policy, DissectImageFlags flags);
 int dissected_image_mount(DissectedImage *m, const char *where, uid_t uid_shift, uid_t uid_range, int userns_fd, DissectImageFlags flags);
 int dissected_image_mount_and_warn(DissectedImage *m, const char *where, uid_t uid_shift, uid_t uid_range, int userns_fd, DissectImageFlags flags);
 
@@ -205,7 +203,6 @@ static inline bool dissected_image_is_bootable_uefi(DissectedImage *m) {
 bool dissected_image_is_portable(DissectedImage *m) _pure_;
 bool dissected_image_is_initrd(DissectedImage *m) _pure_;
 
-DecryptedImage* decrypted_image_ref(DecryptedImage *p);
 DecryptedImage* decrypted_image_unref(DecryptedImage *p);
 DEFINE_TRIVIAL_CLEANUP_FUNC(DecryptedImage*, decrypted_image_unref);
 
@@ -217,14 +214,9 @@ DEFINE_TRIVIAL_CLEANUP_FUNC(ImageFilter*, image_filter_free);
 bool image_filter_test(const ImageFilter *filter, PartitionDesignator d, const char *label);
 int image_filter_parse(const char *s, ImageFilter **ret);
 
+bool dm_verity_require_signatures(void);
 int verity_settings_load(VeritySettings *verity, const char *image, const char *root_hash_path, const char *root_hash_sig_path);
-
-static inline bool verity_settings_set(const VeritySettings *settings) {
-        return settings &&
-                (iovec_is_set(&settings->root_hash) ||
-                 iovec_is_set(&settings->root_hash_sig) ||
-                 settings->data_path);
-}
+int verity_validate_signature_userspace(const struct iovec *root_hash, const struct iovec *root_hash_sig, const char *root);
 
 void verity_settings_done(VeritySettings *verity);
 VeritySettings* verity_settings_free(VeritySettings *v);
@@ -251,7 +243,18 @@ bool dissected_image_verity_candidate(const DissectedImage *image, PartitionDesi
 bool dissected_image_verity_ready(const DissectedImage *image, PartitionDesignator d);
 bool dissected_image_verity_sig_ready(const DissectedImage *image, PartitionDesignator d);
 
-int mount_image_privately_interactively(const char *image, const ImagePolicy *image_policy, DissectImageFlags flags, char **ret_directory, int *ret_dir_fd, LoopDevice **ret_loop_device);
+int mount_image_privately_full(const char *image, const ImagePolicy *image_policy, DissectImageFlags flags, const char *passphrase, AskPasswordFlags ask_password_flags, char **ret_directory, int *ret_dir_fd, LoopDevice **ret_loop_device);
+static inline int mount_image_privately_interactively(const char *image, const ImagePolicy *image_policy, DissectImageFlags flags, char **ret_directory, int *ret_dir_fd, LoopDevice **ret_loop_device) {
+        return mount_image_privately_full(
+                        image,
+                        image_policy,
+                        flags,
+                        /* passphrase= */ NULL,
+                        /* ask_password_flags= */ 0,
+                        ret_directory,
+                        ret_dir_fd,
+                        ret_loop_device);
+}
 
 int verity_dissect_and_mount(
                 int src_fd,
@@ -293,11 +296,15 @@ int mountfsd_connect(sd_varlink **ret);
  * operations under the original identity, until the connection is closed. The 'link' parameter may be passed
  * as NULL in which case a short-lived connection is created, just to execute the requested operation. */
 
-int mountfsd_mount_image_fd(sd_varlink *vl, int image_fd, int userns_fd, const MountOptions *options, const ImagePolicy *image_policy, const VeritySettings *verity, DissectImageFlags flags, DissectedImage **ret);
+int mountfsd_mount_image_fd_full(sd_varlink *vl, int image_fd, int userns_fd, const MountOptions *options, const ImagePolicy *image_policy, const VeritySettings *verity, DissectImageFlags flags, bool pin_image_policy, DissectedImage **ret, ImagePolicy **ret_pinned_image_policy);
+static inline int mountfsd_mount_image_fd(sd_varlink *vl, int image_fd, int userns_fd, const MountOptions *options, const ImagePolicy *image_policy, const VeritySettings *verity, DissectImageFlags flags, DissectedImage **ret) {
+        return mountfsd_mount_image_fd_full(vl, image_fd, userns_fd, options, image_policy, verity, flags, /* pin_image_policy= */ false, ret, /* ret_pinned_image_policy= */ NULL);
+}
 int mountfsd_mount_image(sd_varlink *vl, const char *path, int userns_fd, const MountOptions *options, const ImagePolicy *image_policy, const VeritySettings *verity, DissectImageFlags flags, DissectedImage **ret);
 int mountfsd_mount_directory_fd(sd_varlink *vl, int directory_fd, int userns_fd, DissectImageFlags flags, int *ret_mount_fd);
 int mountfsd_mount_directory(sd_varlink *vl, const char *path, int userns_fd, DissectImageFlags flags, int *ret_mount_fd);
 
+int mkdir_foreign_at_full(int parent_fd, const char *name, mode_t mode, XOpenFlags xopen_flags, int *ret_directory_fd);
 int mkdir_foreign_at(int parent_fd, const char *name, mode_t mode, int *ret_directory_fd);
 int mkdir_foreign(const char *path, mode_t mode, int *ret_directory_fd);
 

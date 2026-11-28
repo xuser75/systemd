@@ -50,6 +50,7 @@
 #include "systemctl-show.h"
 #include "systemctl-util.h"
 #include "terminal-util.h"
+#include "unit-name.h"
 #include "utf8.h"
 
 static OutputFlags get_output_flags(void) {
@@ -192,6 +193,7 @@ typedef struct UnitStatusInfo {
         const char *following;
 
         char **documentation;
+        char **tags;
 
         const char *fragment_path;
         const char *source_path;
@@ -312,6 +314,7 @@ typedef struct UnitStatusInfo {
 
 static void unit_status_info_done(UnitStatusInfo *info) {
         strv_free(info->documentation);
+        strv_free(info->tags);
         strv_free(info->dropin_paths);
         strv_free(info->triggered_by);
         strv_free(info->triggers);
@@ -405,7 +408,7 @@ static void print_status_info(
                 on = off = "";
 
         path = i->source_path ?: i->fragment_path;
-        if (path && terminal_urlify_path(path, NULL, &formatted_path) >= 0)
+        if (path && terminal_urlify_path(path, /* text= */ NULL, &formatted_path) >= 0)
                 path = formatted_path;
 
         if (!isempty(i->load_error))
@@ -431,6 +434,13 @@ static void print_status_info(
 
         if (i->transient)
                 printf("  Transient: yes\n");
+
+        if (arg_runtime_scope == RUNTIME_SCOPE_USER) {
+                _cleanup_free_ char *app_id = NULL;
+                r = unit_name_to_app_id(i->id, &app_id);
+                if (r >= 0)
+                        printf("     App ID: %s\n", app_id);
+        }
 
         if (!strv_isempty(i->dropin_paths)) {
                 _cleanup_free_ char *dir = NULL;
@@ -613,13 +623,16 @@ static void print_status_info(
                 _cleanup_free_ char *formatted = NULL;
                 const char *q;
 
-                if (terminal_urlify(*t, NULL, &formatted) >= 0)
+                if (terminal_urlify(*t, /* text= */ NULL, &formatted) >= 0)
                         q = formatted;
                 else
                         q = *t;
 
                 printf("   %*s %s\n", 9, t == i->documentation ? "Docs:" : "", q);
         }
+
+        STRV_FOREACH(t, i->tags)
+                printf("   %*s %s\n", 9, t == i->tags ? "Tags:" : "", *t);
 
         STRV_FOREACH_PAIR(t, t2, i->listen)
                 printf("   %*s %s (%s)\n", 9, t == i->listen ? "Listen:" : "", *t2, *t);
@@ -648,7 +661,7 @@ static void print_status_info(
                         argv = quote_command_line(p->argv, SHELL_ESCAPE_EMPTY);
                 printf("    Process: "PID_FMT" %s=%s ", p->pid, p->name, strna(argv));
 
-                good = is_clean_exit(p->code, p->status, EXIT_CLEAN_DAEMON, NULL);
+                good = is_clean_exit(p->code, p->status, EXIT_CLEAN_DAEMON, /* success_status= */ NULL);
                 if (!good) {
                         on = p->ignore ? ansi_highlight_yellow() : ansi_highlight_red();
                         off = ansi_normal();
@@ -964,10 +977,8 @@ static void show_unit_help(UnitStatusInfo *i) {
 
         assert(i);
 
-        if (!i->documentation) {
-                log_info("Documentation for %s not known.", i->id);
-                return;
-        }
+        if (!i->documentation)
+                return (void) log_info("Documentation for %s not known.", i->id);
 
         STRV_FOREACH(doc, i->documentation) {
                 const char *p;
@@ -987,7 +998,7 @@ static void show_unit_help(UnitStatusInfo *i) {
                         _cleanup_free_ char *t = NULL;
 
                         if ((p = startswith(*doc, "file://")))
-                                (void) terminal_urlify_path(p, NULL, &t);
+                                (void) terminal_urlify_path(p, /* text= */ NULL, &t);
 
                         printf("Additional documentation: %s\n", t ?: p ?: *doc);
                 }
@@ -1247,7 +1258,7 @@ static int print_property(
                         if (u > 0)
                                 bus_print_property_valuef(name, expected_value, flags, "%"PRIu32, u);
                         else
-                                bus_print_property_value(name, expected_value, flags, NULL);
+                                bus_print_property_value(name, expected_value, flags, /* value= */ NULL);
 
                         return 1;
 
@@ -1272,11 +1283,11 @@ static int print_property(
                         if (!isempty(a) || !isempty(b))
                                 bus_print_property_valuef(name, expected_value, flags, "%s \"%s\"", strempty(a), strempty(b));
                         else
-                                bus_print_property_value(name, expected_value, flags, NULL);
+                                bus_print_property_value(name, expected_value, flags, /* value= */ NULL);
 
                         return 1;
 
-                } else if (STR_IN_SET(name, "SystemCallFilter", "SystemCallLog", "RestrictAddressFamilies", "RestrictNetworkInterfaces", "RestrictFileSystems")) {
+                } else if (STR_IN_SET(name, "SystemCallFilter", "SystemCallLog", "RestrictAddressFamilies", "RestrictNetworkInterfaces", "RestrictFileSystems", "IOUringFilter")) {
                         _cleanup_strv_free_ char **l = NULL;
                         int allow_list;
 
@@ -1331,7 +1342,7 @@ static int print_property(
                         if (!isempty(s))
                                 bus_print_property_valuef(name, expected_value, flags, "%s%s", ignore ? "-" : "", s);
                         else
-                                bus_print_property_value(name, expected_value, flags, NULL);
+                                bus_print_property_value(name, expected_value, flags, /* value= */ NULL);
 
                         return 1;
 
@@ -1839,7 +1850,7 @@ static int print_property(
                                 if (!eq)
                                         continue;
 
-                                if (!journal_field_valid(p, eq - (const char*) p, false))
+                                if (!journal_field_valid(p, eq - (const char*) p, /* allow_protected= */ false))
                                         continue;
 
                                 str = malloc(sz + 1);
@@ -2102,7 +2113,9 @@ static int print_property(
                                 return bus_log_parse_error(r);
 
                         return 1;
-                } else if (STR_IN_SET(name, "StateDirectorySymlink", "RuntimeDirectorySymlink", "CacheDirectorySymlink", "LogsDirectorySymlink")) {
+                } else if (STR_IN_SET(name,
+                                      "StateDirectorySymlink", "RuntimeDirectorySymlink", "CacheDirectorySymlink",
+                                      "LogsDirectorySymlink", "ConfigurationDirectorySymlink")) {
                         const char *a, *p;
                         uint64_t symlink_flags;
 
@@ -2110,8 +2123,16 @@ static int print_property(
                         if (r < 0)
                                 return bus_log_parse_error(r);
 
-                        while ((r = sd_bus_message_read(m, "(sst)", &a, &p, &symlink_flags)) > 0)
-                                bus_print_property_valuef(name, expected_value, flags, "%s:%s", a, p);
+                        while ((r = sd_bus_message_read(m, "(sst)", &a, &p, &symlink_flags)) > 0) {
+                                const char *flags_string = exec_directory_flags_to_string(symlink_flags);
+                                if (flags_string)
+                                        bus_print_property_valuef(name, expected_value, flags, "%s:%s%s%s", a, p,
+                                                                  isempty(flags_string) ? "" : ":", flags_string);
+                                else
+                                        /* Preserve unknown bits from a newer manager without aborting the dump. */
+                                        bus_print_property_valuef(name, expected_value, flags, "%s:%s:%" PRIu64,
+                                                                  a, p, symlink_flags);
+                        }
                         if (r < 0)
                                 return bus_log_parse_error(r);
 
@@ -2218,6 +2239,7 @@ static int show_one(
                 { "Description",                    "s",               NULL,           offsetof(UnitStatusInfo, description)                       },
                 { "Following",                      "s",               NULL,           offsetof(UnitStatusInfo, following)                         },
                 { "Documentation",                  "as",              NULL,           offsetof(UnitStatusInfo, documentation)                     },
+                { "Tags",                           "as",              NULL,           offsetof(UnitStatusInfo, tags)                              },
                 { "FragmentPath",                   "s",               NULL,           offsetof(UnitStatusInfo, fragment_path)                     },
                 { "SourcePath",                     "s",               NULL,           offsetof(UnitStatusInfo, source_path)                       },
                 { "ControlGroup",                   "s",               NULL,           offsetof(UnitStatusInfo, control_group)                     },
@@ -2396,7 +2418,7 @@ static int show_one(
                 return 0;
         }
 
-        r = sd_bus_message_rewind(reply, true);
+        r = sd_bus_message_rewind(reply, /* complete= */ true);
         if (r < 0)
                 return log_error_errno(r, "Failed to rewind: %s", bus_error_message(&error, r));
 
@@ -2427,7 +2449,7 @@ static int show_all(
         unsigned c;
         int r, ret = 0;
 
-        r = get_unit_list(bus, NULL, NULL, &unit_infos, 0, &reply);
+        r = get_unit_list(bus, /* machine= */ NULL, /* patterns= */ NULL, &unit_infos, 0, &reply);
         if (r < 0)
                 return r;
 
@@ -2474,7 +2496,7 @@ static int show_system_status(sd_bus *bus) {
                         machine_info_property_map,
                         BUS_MAP_STRDUP,
                         &error,
-                        NULL,
+                        /* ret_reply= */ NULL,
                         &mi);
         if (r < 0)
                 return log_error_errno(r, "Failed to read server status: %s", bus_error_message(&error, r));
@@ -2557,7 +2579,7 @@ int verb_show(int argc, char *argv[], uintptr_t _data, void *userdata) {
                 if (!arg_states && !arg_types) {
                         if (show_mode == SYSTEMCTL_SHOW_PROPERTIES)
                                 /* systemctl show --all → show properties of the manager */
-                                return show_one(bus, "/org/freedesktop/systemd1", NULL, show_mode, &new_line, &ellipsized);
+                                return show_one(bus, "/org/freedesktop/systemd1", /* unit= */ NULL, show_mode, &new_line, &ellipsized);
 
                         r = show_system_status(bus);
                         if (r < 0)
@@ -2604,7 +2626,7 @@ int verb_show(int argc, char *argv[], uintptr_t _data, void *userdata) {
                 if (!strv_isempty(patterns)) {
                         _cleanup_strv_free_ char **names = NULL;
 
-                        r = expand_unit_names(bus, patterns, NULL, &names, NULL);
+                        r = expand_unit_names(bus, patterns, /* suffix= */ NULL, &names, /* ret_expanded= */ NULL);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to expand names: %m");
 

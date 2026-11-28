@@ -15,6 +15,7 @@
 #include "bpf-link.h"
 #include "bpf-util.h"
 #include "build.h"
+#include "bus-polkit.h"
 #include "bus-util.h"
 #include "chase.h"
 #include "devnum-util.h"
@@ -87,6 +88,7 @@ static uid_t arg_uid = UID_INVALID;
 static pid_t arg_pid = 0;
 static char *arg_socket_path = NULL;
 static bool arg_socket_path_anonymous = false;
+static char *arg_polkit_action = NULL;
 
 static void push_fds_done(PushFds *p) {
         assert(p);
@@ -98,6 +100,7 @@ static void push_fds_done(PushFds *p) {
 STATIC_DESTRUCTOR_REGISTER(arg_graceful, strv_freep);
 STATIC_DESTRUCTOR_REGISTER(arg_push_fds, push_fds_done);
 STATIC_DESTRUCTOR_REGISTER(arg_socket_path, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_polkit_action, freep);
 
 static int parse_argv(int argc, char *argv[], char ***ret_args) {
         int r;
@@ -207,9 +210,9 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                                 /* We usually expect a numeric fd spec, but as an extension let's treat this
                                  * as a path to open in read-only mode in case this is clearly an absolute or
                                  * relative path */
-                                add_fd = open(opts.arg, O_CLOEXEC|O_RDONLY|O_NOCTTY);
+                                add_fd = xopenat(AT_FDCWD, opts.arg, O_RDONLY|O_NOCTTY);
                                 if (add_fd < 0)
-                                        return log_error_errno(errno, "Failed to open '%s': %m", opts.arg);
+                                        return log_error_errno(add_fd, "Failed to open '%s': %m", opts.arg);
                         } else {
                                 int parsed_fd = parse_fd(opts.arg);
                                 if (parsed_fd < 0)
@@ -250,6 +253,17 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                         }
                         break;
 
+                OPTION_LONG("polkit-action", "ACTION", "Authorize clients via the specified polkit action before upgrading"):
+                        if (isempty(opts.arg)) {
+                                arg_polkit_action = mfree(arg_polkit_action);
+                                break;
+                        }
+
+                        r = free_and_strdup_warn(&arg_polkit_action, opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
                 OPTION_COMMON_INTROSPECT_CLI:
                         return introspect_cli(arg_json_format_flags);
                 }
@@ -276,9 +290,9 @@ static int varlink_connect_auto(sd_varlink **ret, const char *where) {
                 _cleanup_close_ int fd = -EBADF;
                 struct stat st;
 
-                fd = open(where, O_PATH|O_CLOEXEC);
+                fd = xopenat(AT_FDCWD, where, O_PATH);
                 if (fd < 0)
-                        return log_error_errno(errno, "Failed to open '%s': %m", where);
+                        return log_error_errno(fd, "Failed to open '%s': %m", where);
 
                 if (fstat(fd, &st) < 0)
                         return log_error_errno(errno, "Failed to stat '%s': %m", where);
@@ -332,7 +346,7 @@ static void get_info_data_done(GetInfoData *d) {
 COMMAND(
         "varlinkctl\0",
         "Introspect Varlink Services.",
-        .man_pages = "varlinkctl(1)\0",
+        .man_page = "varlinkctl(1)",
         .footer = "With --exec, specify the command to invoke:\n"
                   "  varlinkctl --exec call ADDRESS METHOD PARAMS -- CMDLINE…",
         .pager_flags = &arg_pager_flags,
@@ -410,7 +424,7 @@ static int verb_info(int argc, char *argv[], uintptr_t _data, void *userdata) {
                 sd_json_variant *v = streq_ptr(argv[0], "list-interfaces") ?
                         sd_json_variant_by_key(reply, "interfaces") : reply;
 
-                return sd_json_variant_dump(v, arg_json_format_flags, stdout, NULL);
+                return sd_json_variant_dump(v, arg_json_format_flags, stdout, /* prefix= */ NULL);
         }
 }
 
@@ -485,80 +499,113 @@ static int verb_introspect(int argc, char *argv[], uintptr_t _data, void *userda
         if (!list_methods && strv_length(interfaces) > 1)
                 arg_json_format_flags |= SD_JSON_FORMAT_SEQ;
 
-        _cleanup_strv_free_ char **methods = NULL;
+        _cleanup_strv_free_ char **methods = NULL, **experimental_methods = NULL;
 
         STRV_FOREACH(i, interfaces) {
+                _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *vi = NULL;
+                static const sd_json_dispatch_field description_table[] = {
+                        { "description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, 0, SD_JSON_MANDATORY },
+                        {}
+                };
                 sd_json_variant *reply = NULL;
-                r = varlink_callbo_and_log(
-                                vl,
-                                "org.varlink.service.GetInterfaceDescription",
-                                &reply,
-                                SD_JSON_BUILD_PAIR_STRING("interface", *i));
+                const char *description = NULL;
+                unsigned line = 0, column = 0;
+
+                /* Keep the helper: it logs the error id a service returns, which sd_varlink_call()
+                 * would fold into -EBADR. */
+                r = varlink_callbo_and_log(vl, "org.varlink.service.GetInterfaceDescription", &reply,
+                                           SD_JSON_BUILD_PAIR_STRING("interface", *i));
                 if (r < 0)
                         return r;
 
-                if (!sd_json_format_enabled(arg_json_format_flags) || list_methods) {
-                        static const sd_json_dispatch_field dispatch_table[] = {
-                                { "description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, 0, SD_JSON_MANDATORY },
-                                {}
-                        };
-                        _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *vi = NULL;
-                        const char *description = NULL;
-                        unsigned line = 0, column = 0;
+                r = sd_json_dispatch(reply, description_table, SD_JSON_LOG|SD_JSON_ALLOW_EXTENSIONS, &description);
+                if (r < 0)
+                        return r;
 
-                        r = sd_json_dispatch(reply, dispatch_table, SD_JSON_LOG|SD_JSON_ALLOW_EXTENSIONS, &description);
-                        if (r < 0)
-                                return r;
+                /* Parse the textual IDL, so that we can colorize it or render it as JSON */
+                r = sd_varlink_idl_parse(ASSERT_PTR(description), &line, &column, &vi);
+                if (r < 0) {
+                        /* The JSON rendering is the result of this parse, so there is nothing to show
+                         * on failure. The raw text is only useful in text mode. */
+                        if (list_methods || sd_json_format_enabled(arg_json_format_flags))
+                                return log_error_errno(r, "Failed to parse returned interface description at %u:%u: %m", line, column);
 
-                        if (!list_methods && i > interfaces)
+                        log_warning_errno(r, "Failed to parse returned interface description at %u:%u, showing raw interface description: %m", line, column);
+
+                        if (i > interfaces)
                                 print_separator();
 
-                        /* Try to parse the returned description, so that we can add syntax highlighting */
-                        r = sd_varlink_idl_parse(ASSERT_PTR(description), &line, &column, &vi);
-                        if (r < 0) {
-                                if (list_methods)
-                                        return log_error_errno(r, "Failed to parse returned interface description at %u:%u: %m", line, column);
+                        pager_open(arg_pager_flags);
+                        fputs_with_newline(stdout, description);
+                        continue;
+                }
 
-                                log_warning_errno(r, "Failed to parse returned interface description at %u:%u, showing raw interface description: %m", line, column);
+                if (list_methods) {
+                        for (const sd_varlink_symbol *const *y = vi->symbols, *symbol; (symbol = *y); y++) {
+                                if (symbol->symbol_type != SD_VARLINK_METHOD)
+                                        continue;
 
-                                pager_open(arg_pager_flags);
-                                fputs_with_newline(stdout, description);
-                        } else if (list_methods) {
-                                for (const sd_varlink_symbol *const *y = vi->symbols, *symbol; (symbol = *y); y++) {
-                                        if (symbol->symbol_type != SD_VARLINK_METHOD)
-                                                continue;
+                                r = strv_extendf(&methods, "%s.%s", vi->name, symbol->name);
+                                if (r < 0)
+                                        return log_oom();
 
-                                        r = strv_extendf(&methods, "%s.%s", vi->name, symbol->name);
+                                if (FLAGS_SET(vi->interface_flags, SD_VARLINK_EXPERIMENTAL) ||
+                                    FLAGS_SET(symbol->symbol_flags, SD_VARLINK_EXPERIMENTAL)) {
+                                        r = strv_extendf(&experimental_methods, "%s.%s", vi->name, symbol->name);
                                         if (r < 0)
                                                 return log_oom();
                                 }
-                        } else {
-                                pager_open(arg_pager_flags);
-                                r = sd_varlink_idl_dump(stdout, vi, SD_VARLINK_IDL_FORMAT_COLOR_AUTO, break_columns());
-                                if (r < 0)
-                                        return log_error_errno(r, "Failed to format parsed interface description: %m");
                         }
+
+                        continue;
+                }
+
+                /* Keep the JSON stream free of separators: a consumer reads it value by value. */
+                if (!sd_json_format_enabled(arg_json_format_flags) && i > interfaces)
+                        print_separator();
+
+                pager_open(arg_pager_flags);
+
+                if (sd_json_format_enabled(arg_json_format_flags)) {
+                        _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL;
+
+                        r = sd_varlink_idl_format_json(vi, &v);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to convert interface description to JSON: %m");
+
+                        r = sd_json_variant_dump(v, arg_json_format_flags, stdout, /* prefix= */ NULL);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to print JSON interface description: %m");
                 } else {
-                        pager_open(arg_pager_flags);
-                        sd_json_variant_dump(reply, arg_json_format_flags, stdout, NULL);
+                        r = sd_varlink_idl_dump(stdout, vi, SD_VARLINK_IDL_FORMAT_COLOR_AUTO, break_columns());
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to format parsed interface description: %m");
                 }
         }
 
         if (list_methods) {
+                /* Only mark experimental methods if connected to a TTY, so that the output stays parsable,
+                 * e.g. for shell completion. Check this before spawning the pager. */
+                bool mark = on_tty();
+
                 pager_open(arg_pager_flags);
 
                 strv_sort_uniq(methods);
 
-                if (!sd_json_format_enabled(arg_json_format_flags))
-                        strv_print(methods);
-                else {
+                if (!sd_json_format_enabled(arg_json_format_flags)) {
+                        STRV_FOREACH(m, methods)
+                                if (mark && strv_contains(experimental_methods, *m))
+                                        printf("%s%s (experimental)%s\n", ansi_bright_yellow(), *m, ansi_normal());
+                                else
+                                        puts(*m);
+                } else {
                         _cleanup_(sd_json_variant_unrefp) sd_json_variant *j = NULL;
 
                         r = sd_json_build(&j, SD_JSON_BUILD_STRV(methods));
                         if (r < 0)
                                 return log_error_errno(r, "Failed to build JSON array: %m");
 
-                        sd_json_variant_dump(j, arg_json_format_flags, stdout, NULL);
+                        sd_json_variant_dump(j, arg_json_format_flags, stdout, /* prefix= */ NULL);
                 }
         }
 
@@ -602,7 +649,7 @@ static int reply_callback(
         }
 
         if (!arg_quiet)
-                sd_json_variant_dump(parameters, arg_json_format_flags, stdout, NULL);
+                sd_json_variant_dump(parameters, arg_json_format_flags, stdout, /* prefix= */ NULL);
 
         return r;
 }
@@ -611,6 +658,36 @@ static int upgrade_forward_done(SocketForward *sf, int error, void *userdata) {
         sd_event *event = ASSERT_PTR(userdata);
 
         return sd_event_exit(event, error < 0 ? error : 0);
+}
+
+static int dup_stdio_fd(int fd, int flags, int *ret_nonblock_reset) {
+        int r;
+
+        assert(fd >= 0);
+        assert(ret_nonblock_reset);
+
+        /* SPLICE_F_NONBLOCK only covers the forwarder's internal pipe, hence stdin/stdout must be
+         * O_NONBLOCK themselves. Reopen (as ptyfwd does) so that the invoking shell's open file description
+         * is not switched to non-blocking too. Sockets cannot be reopened, hence the fallback. */
+        r = fd_dup_or_reopen_stdio_nonblock(fd, flags);
+        if (r >= 0) {
+                *ret_nonblock_reset = -EBADF;
+                return r;
+        }
+
+        log_debug_errno(r, "Failed to reopen fd %i, using a dup instead: %m", fd);
+
+        _cleanup_close_ int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0)
+                return -errno;
+
+        /* The dup shares the open file description, whoever uses it after us expects it blocking again. */
+        r = fd_nonblock(dup_fd, /* nonblock= */ true);
+        if (r < 0)
+                return r;
+        *ret_nonblock_reset = r > 0 ? fd : -EBADF;
+
+        return TAKE_FD(dup_fd);
 }
 
 /* This will only return if something goes wrong, otherwise the exec_cmdline
@@ -631,7 +708,7 @@ static int exec_with_listen_fds(char **exec_cmdline, int *fds, size_t n_fds) {
         if (r < 0)
                 return log_error_errno(r, "Failed to rearrange file descriptors: %m");
 
-        r = fd_cloexec_many(fds, n_fds, false);
+        r = fd_cloexec_many(fds, n_fds, /* cloexec= */ false);
         if (r < 0)
                 return log_error_errno(r, "Failed to disable O_CLOEXEC for file descriptors: %m");
 
@@ -659,8 +736,84 @@ static int exec_with_listen_fds(char **exec_cmdline, int *fds, size_t n_fds) {
 
         log_debug("Executing: %s", j);
 
-        execvp(exec_cmdline[0], exec_cmdline);
-        return log_error_errno(errno, "Failed to execute '%s': %m", j);
+        r = execvp_safe(exec_cmdline[0], exec_cmdline);
+        return log_error_errno(r, "Failed to execute '%s': %m", j);
+}
+
+static int notice_if_method_experimental(sd_varlink **vl, const char *url, const char *method) {
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, 0, SD_JSON_MANDATORY },
+                {}
+        };
+        _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *vi = NULL;
+        _cleanup_free_ char *interface = NULL;
+        const char *error_id = NULL, *description = NULL, *name;
+        const sd_varlink_symbol *symbol;
+        sd_json_variant *reply = NULL;
+        int r;
+
+        assert(vl);
+        assert(*vl);
+        assert(url);
+        assert(method);
+
+        /* Let the user know if they are calling an experimental method. This requires an additional
+         * roundtrip, hence only do it if somebody is watching. Failures are not fatal, after all this is
+         * purely informational, but the connection might be unusable after a failed call (e.g. after a
+         * disconnect), hence reconnect in that case. Timeouts are fatal however, as otherwise we'd wait
+         * twice as long for a hung service. Note that this must be called before any fds are pushed, as
+         * these would otherwise be sent along with the introspection call. */
+
+        if (arg_quiet || !isatty_safe(STDERR_FILENO))
+                return 0;
+
+        r = varlink_idl_split_qualified_symbol_name(method, &interface, &name);
+        if (r < 0)
+                return log_error_errno(r, "Failed to split method name '%s': %m", method);
+
+        if (streq(interface, "org.varlink.service"))
+                return 0;
+
+        r = sd_varlink_callbo(
+                        *vl,
+                        "org.varlink.service.GetInterfaceDescription",
+                        &reply,
+                        &error_id,
+                        SD_JSON_BUILD_PAIR_STRING("interface", interface));
+        if (r == -ETIME)
+                return log_error_errno(r, "Timed out while introspecting interface '%s': %m", interface);
+        if (r < 0) {
+                log_debug_errno(r, "Failed to introspect interface '%s', reconnecting: %m", interface);
+
+                *vl = sd_varlink_unref(*vl);
+                return varlink_connect_auto(vl, url);
+        }
+        if (error_id) {
+                log_debug("Failed to introspect interface '%s', ignoring: %s", interface, error_id);
+                return 0;
+        }
+
+        r = sd_json_dispatch(reply, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &description);
+        if (r < 0) {
+                log_debug_errno(r, "Failed to dispatch interface description, ignoring: %m");
+                return 0;
+        }
+
+        r = sd_varlink_idl_parse(description, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &vi);
+        if (r < 0) {
+                log_debug_errno(r, "Failed to parse interface description, ignoring: %m");
+                return 0;
+        }
+
+        symbol = varlink_idl_find_symbol(vi, SD_VARLINK_METHOD, name);
+        if (!symbol)
+                return 0;
+
+        if (FLAGS_SET(vi->interface_flags, SD_VARLINK_EXPERIMENTAL) ||
+            FLAGS_SET(symbol->symbol_flags, SD_VARLINK_EXPERIMENTAL))
+                log_notice("Method %s() is experimental, it may change incompatibly or be removed in future versions.", method);
+
+        return 0;
 }
 
 static int varlink_call_and_upgrade(const char *url, const char *method, sd_json_variant *parameters, char **exec_cmdline) {
@@ -672,6 +825,10 @@ static int varlink_call_and_upgrade(const char *url, const char *method, sd_json
         int r;
 
         r = varlink_connect_auto(&vl, url);
+        if (r < 0)
+                return r;
+
+        r = notice_if_method_experimental(&vl, url, method);
         if (r < 0)
                 return r;
 
@@ -723,18 +880,29 @@ static int varlink_call_and_upgrade(const char *url, const char *method, sd_json
 
         /* No --exec: bidirectional proxy between stdin/stdout and the upgraded socket */
 
+        /* splice() into a socket honours the socket's O_NONBLOCK, not SPLICE_F_NONBLOCK. */
+        r = fd_nonblock(input_fd, /* nonblock= */ true);
+        if (r < 0)
+                return log_error_errno(r, "Failed to set upgraded input fd to non-blocking mode: %m");
+
+        r = fd_nonblock(output_fd, /* nonblock= */ true);
+        if (r < 0)
+                return log_error_errno(r, "Failed to set upgraded output fd to non-blocking mode: %m");
+
         /* Use a clean event loop just for the forwarding to avoid any interference. */
         r = sd_event_new(&event);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate event loop: %m");
 
-        _cleanup_close_ int stdin_fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
-        if (stdin_fd < 0)
-                return log_error_errno(errno, "Failed to dup stdin: %m");
+        _cleanup_(nonblock_resetp) int stdin_nonblock_reset = -EBADF, stdout_nonblock_reset = -EBADF;
 
-        _cleanup_close_ int stdout_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        _cleanup_close_ int stdin_fd = dup_stdio_fd(STDIN_FILENO, O_RDONLY, &stdin_nonblock_reset);
+        if (stdin_fd < 0)
+                return log_error_errno(stdin_fd, "Failed to dup stdin: %m");
+
+        _cleanup_close_ int stdout_fd = dup_stdio_fd(STDOUT_FILENO, O_WRONLY, &stdout_nonblock_reset);
         if (stdout_fd < 0)
-                return log_error_errno(errno, "Failed to dup stdout: %m");
+                return log_error_errno(stdout_fd, "Failed to dup stdout: %m");
 
         r = socket_forward_new_pair(
                         event,
@@ -838,6 +1006,10 @@ static int verb_call(int argc, char *argv[], uintptr_t _data, void *userdata) {
         if (r < 0)
                 return r;
 
+        r = notice_if_method_experimental(&vl, url, method);
+        if (r < 0)
+                return r;
+
         if (arg_push_fds.n_fds > 0) {
                 r = sd_varlink_set_allow_fd_passing_output(vl, true);
                 if (r < 0)
@@ -882,7 +1054,7 @@ static int verb_call(int argc, char *argv[], uintptr_t _data, void *userdata) {
                         return r;
 
                 pager_open(arg_pager_flags);
-                sd_json_variant_dump(reply, arg_json_format_flags, stdout, NULL);
+                sd_json_variant_dump(reply, arg_json_format_flags, stdout, /* prefix= */ NULL);
                 return r;
 
         } else if (arg_method_flags & SD_VARLINK_METHOD_ONEWAY) {
@@ -1019,7 +1191,7 @@ static int verb_call(int argc, char *argv[], uintptr_t _data, void *userdata) {
 
                 pager_open(arg_pager_flags);
 
-                sd_json_variant_dump(reply, arg_json_format_flags, stdout, NULL);
+                sd_json_variant_dump(reply, arg_json_format_flags, stdout, /* prefix= */ NULL);
                 return r;
         }
 
@@ -1037,11 +1209,11 @@ static int verb_validate_idl(int argc, char *argv[], uintptr_t _data, void *user
         fname = argc > 1 ? argv[1] : NULL;
 
         if (fname) {
-                r = read_full_file(fname, &text, NULL);
+                r = read_full_file(fname, &text, /* ret_size= */ NULL);
                 if (r < 0)
                         return log_error_errno(r, "Failed to read interface description file '%s': %m", fname);
         } else {
-                r = read_full_stream(stdin, &text, NULL);
+                r = read_full_stream(stdin, &text, /* ret_size= */ NULL);
                 if (r < 0)
                         return log_error_errno(r, "Failed to read interface description from stdin: %m");
 
@@ -1093,10 +1265,10 @@ static int verb_list_registry(int argc, char *argv[], uintptr_t _data, void *use
 
         (void) table_set_sort(table, (size_t) 0);
 
-        _cleanup_close_ int regfd = open(reg_path, O_DIRECTORY|O_CLOEXEC);
+        _cleanup_close_ int regfd = xopenat(AT_FDCWD, reg_path, O_DIRECTORY);
         if (regfd < 0)  {
-                if (errno != ENOENT)
-                        return log_error_errno(errno, "Failed to open '%s': %m", reg_path);
+                if (regfd != -ENOENT)
+                        return log_error_errno(regfd, "Failed to open '%s': %m", reg_path);
         } else {
                 _cleanup_free_ DirectoryEntries *des = NULL;
                 r = readdir_all(regfd, RECURSE_DIR_IGNORE_DOT|RECURSE_DIR_ENSURE_TYPE, &des);
@@ -1155,7 +1327,7 @@ static int verb_list_registry(int argc, char *argv[], uintptr_t _data, void *use
                         }
 
                         default:
-                                log_debug("Ignoring inode '%s' of unexpected type: %m", de->d_name);
+                                log_debug("Ignoring inode '%s' of unexpected type.", de->d_name);
                         }
                 }
         }
@@ -1277,9 +1449,9 @@ static int verb_list_sockets(int argc, char *argv[], uintptr_t _data, void *user
                  * symlink), and verify it really is a socket whose inode and backing device match what
                  * netlink told us. This guards against the path having been unlinked/replaced in the
                  * meantime, so that we only ever read xattrs off the right inode. */
-                _cleanup_close_ int fd = open(path, O_PATH|O_CLOEXEC|O_NOFOLLOW);
+                _cleanup_close_ int fd = xopenat(AT_FDCWD, path, O_PATH|O_NOFOLLOW);
                 if (fd < 0) {
-                        log_debug_errno(errno, "Failed to open reported AF_UNIX socket path '%s', skipping: %m", path);
+                        log_debug_errno(fd, "Failed to open reported AF_UNIX socket path '%s', skipping: %m", path);
                         continue;
                 }
 
@@ -1360,24 +1532,25 @@ static int varlink_server_add_interface_from_method(sd_varlink_server *s, const 
         assert(method);
         assert(ret_interface);
 
-        const char *dot = strrchr(method, '.');
-        assert(dot);
+        _cleanup_free_ char *interface_name = NULL;
+        const char *name;
+        int r;
 
-        _cleanup_free_ char *interface_name = strndup(method, dot - method);
-        if (!interface_name)
-                return log_oom();
+        r = varlink_idl_split_qualified_symbol_name(method, &interface_name, &name);
+        if (r < 0)
+                return log_error_errno(r, "Failed to split method name '%s': %m", method);
 
         /* Note that we do not need to put the upgrade flag comment here, it is added automatically
          * by varlink_idl_format_symbol() because of the SD_VARLINK_REQUIRES_UPGRADE flag. */
         _cleanup_free_ char *idl_text = strjoin(
                         "interface ", interface_name, "\n"
                         "\n"
-                        "method ", dot + 1, " () -> ()\n");
+                        "method ", name, " () -> ()\n");
         if (!idl_text)
                 return log_oom();
 
         _cleanup_(sd_varlink_interface_freep) sd_varlink_interface *iface = NULL;
-        int r = sd_varlink_idl_parse(idl_text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &iface);
+        r = sd_varlink_idl_parse(idl_text, /* reterr_line= */ NULL, /* reterr_column= */ NULL, &iface);
         if (r < 0)
                 return log_error_errno(r, "Failed to parse IDL for method '%s': %m", method);
 
@@ -1394,13 +1567,46 @@ static int varlink_server_add_interface_from_method(sd_varlink_server *s, const 
         return 0;
 }
 
+typedef struct ServeContext {
+        char **exec_cmdline;
+        Hashmap *polkit_registry;
+} ServeContext;
+
+static void serve_context_done(ServeContext *c) {
+        assert(c);
+
+        c->polkit_registry = hashmap_free(c->polkit_registry);
+}
+
 static int method_serve_upgrade(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
-        char **exec_cmdline = ASSERT_PTR(userdata);
+        ServeContext *c = ASSERT_PTR(userdata);
         _cleanup_close_ int input_fd = -EBADF, output_fd = -EBADF;
         int r;
 
         if (!FLAGS_SET(flags, SD_VARLINK_METHOD_UPGRADE))
-                return sd_varlink_error(link, SD_VARLINK_ERROR_EXPECTED_UPGRADE, NULL);
+                return sd_varlink_error(link, SD_VARLINK_ERROR_EXPECTED_UPGRADE, /* parameters= */ NULL);
+
+        if (arg_polkit_action) {
+                /* Pass POLKIT_DONT_REPLY so that the helper never answers the client itself: it only does
+                 * so on some denial paths, hence always reply on our own instead. Any error, privilege
+                 * related or not, looks like a denial to the client to avoid leaking information. */
+                r = varlink_verify_polkit_async_full(
+                                link,
+                                /* bus= */ NULL,
+                                arg_polkit_action,
+                                /* details= */ NULL,
+                                /* good_user= */ UID_INVALID,
+                                POLKIT_DONT_REPLY,
+                                &c->polkit_registry,
+                                /* ret_admin= */ NULL);
+                if (r < 0) {
+                        if (!ERRNO_IS_NEG_PRIVILEGE(r))
+                                log_warning_errno(r, "Failed to check polkit authorization, denying: %m");
+                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
+                }
+                if (r == 0) /* polkit query in flight, we are dispatched again once it is answered */
+                        return 0;
+        }
 
         r = sd_varlink_reply_and_upgrade(link, /* parameters= */ NULL, &input_fd, &output_fd);
         if (r < 0)
@@ -1408,7 +1614,7 @@ static int method_serve_upgrade(sd_varlink *link, sd_json_variant *parameters, s
 
         /* Copy exec_cmdline before forking: pidref_safe_fork() calls rename_process() which
          * overwrites the argv area that exec_cmdline points into. */
-        _cleanup_strv_free_ char **cmdline_copy = strv_copy(exec_cmdline);
+        _cleanup_strv_free_ char **cmdline_copy = strv_copy(c->exec_cmdline);
         if (!cmdline_copy)
                 return log_oom();
 
@@ -1421,8 +1627,8 @@ static int method_serve_upgrade(sd_varlink *link, sd_json_variant *parameters, s
         if (r < 0)
                 return r;
         if (r == 0) {
-                execvp(cmdline_copy[0], cmdline_copy);
-                log_error_errno(errno, "Failed to execute '%s': %m", cmdline_copy[0]);
+                r = execvp_safe(cmdline_copy[0], cmdline_copy);
+                log_error_errno(r, "Failed to execute '%s': %m", cmdline_copy[0]);
                 _exit(EXIT_FAILURE);
         }
 
@@ -1433,14 +1639,14 @@ VERB(verb_serve, "serve", "METHOD CMDLINE…\0", 3, VERB_ANY, 0, "Serve a comman
 static int verb_serve(int argc, char *argv[], uintptr_t _data, void *userdata) {
         _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *s = NULL;
         _cleanup_(sd_event_unrefp) sd_event *event = NULL;
+        _cleanup_(serve_context_done) ServeContext context = {};
         const char *method;
-        char **exec_cmdline;
         int r, n;
 
         assert(argc >= 3); /* Guaranteed by verb dispatch table */
 
         method = argv[1];
-        exec_cmdline = argv + 2;
+        context.exec_cmdline = argv + 2;
 
         r = varlink_idl_qualified_symbol_name_is_valid(method);
         if (r < 0)
@@ -1461,7 +1667,9 @@ static int verb_serve(int argc, char *argv[], uintptr_t _data, void *userdata) {
         if (r < 0)
                 return log_error_errno(r, "Failed to get event loop: %m");
 
-        r = sd_varlink_server_new(&s, SD_VARLINK_SERVER_INHERIT_USERDATA|SD_VARLINK_SERVER_UPGRADABLE);
+        r = sd_varlink_server_new(&s,
+                                  (arg_polkit_action ? SD_VARLINK_SERVER_ACCOUNT_UID : 0)|
+                                  SD_VARLINK_SERVER_INHERIT_USERDATA|SD_VARLINK_SERVER_UPGRADABLE);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate varlink server: %m");
 
@@ -1482,7 +1690,7 @@ static int verb_serve(int argc, char *argv[], uintptr_t _data, void *userdata) {
         if (r < 0)
                 return log_error_errno(r, "Failed to add interface for method '%s': %m", method);
 
-        sd_varlink_server_set_userdata(s, exec_cmdline);
+        sd_varlink_server_set_userdata(s, &context);
 
         r = sd_varlink_server_listen_fd(s, SD_LISTEN_FDS_START);
         if (r < 0)
@@ -1524,13 +1732,6 @@ static Hashmap* monitor_json_buffers_free(Hashmap *h) {
         return hashmap_free(h);
 }
 
-static void monitor_json_buffer_consume(MonitorJsonBuffer *buf, size_t len) {
-        assert(len <= buf->data.iov_len);
-        buf->data.iov_len -= len;
-        if (buf->data.iov_len > 0)
-                memmove(buf->data.iov_base, (char*) buf->data.iov_base + len, buf->data.iov_len);
-}
-
 static void monitor_json_buffer_display_json(const MonitorJsonBuffer *buf, sd_json_variant *data, bool truncated) {
         assert(buf);
 
@@ -1561,7 +1762,7 @@ static void monitor_json_buffer_display_json(const MonitorJsonBuffer *buf, sd_js
                         SD_JSON_BUILD_PAIR_CONDITION(!!data, "data", SD_JSON_BUILD_VARIANT(data)),
                         SD_JSON_BUILD_PAIR_CONDITION(truncated, "truncated", SD_JSON_BUILD_BOOLEAN(true)));
 
-        (void) sd_json_variant_dump(v, arg_json_format_flags, stdout, NULL);
+        (void) sd_json_variant_dump(v, arg_json_format_flags, stdout, /* prefix= */ NULL);
 }
 
 static void monitor_json_buffer_display_pretty(const MonitorJsonBuffer *buf, sd_json_variant *data, const char *msg, size_t msg_len, bool truncated) {
@@ -1674,7 +1875,7 @@ static void monitor_process_packet(
                 fflush(stdout);
 
                 buf->truncated = false;
-                monitor_json_buffer_consume(buf, msg_len + 1);
+                assert_se(iovec_consume(&buf->data, msg_len + 1));
         }
 
         if (buf->data.iov_len == 0)
@@ -1696,7 +1897,7 @@ static int on_monitor_ringbuf_io(sd_event_source *s, int fd, uint32_t events, vo
         struct ring_buffer *rb = ASSERT_PTR(userdata);
         int r;
 
-        r = sym_ring_buffer__poll(rb, /* timeout_msec= */ 0);
+        r = sym_ring_buffer__poll(rb, /* timeout_ms= */ 0);
         if (r < 0)
                 return log_error_errno(r, "Failed to consume BPF ring buffer: %m");
 
@@ -1743,7 +1944,7 @@ static int on_monitor_reply(
         }
 
         if (!(flags & SD_VARLINK_REPLY_CONTINUES))
-                return sd_event_exit(c->event, 0);
+                return sd_event_exit(c->event, /* code= */ 0);
 
         if (c->ringbuf_fd >= 0)
                 return log_error_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Received unexpected additional reply from monitor.");
@@ -1757,7 +1958,7 @@ static int on_monitor_reply(
         if (c->ringbuf_fd < 0)
                 return log_error_errno(c->ringbuf_fd, "Failed to take ring buffer fd from varlink connection: %m");
 
-        c->rb = sym_ring_buffer__new(c->ringbuf_fd, on_bpf_ringbuf_sample, &c->json_buffers, NULL);
+        c->rb = sym_ring_buffer__new(c->ringbuf_fd, on_bpf_ringbuf_sample, &c->json_buffers, /* opts= */ NULL);
         if (!c->rb)
                 return log_error_errno(errno, "Failed to create BPF ring buffer consumer: %m");
 
@@ -1765,7 +1966,7 @@ static int on_monitor_reply(
         if (poll_fd < 0)
                 return log_error_errno(poll_fd, "Failed to get poll fd of ring buffer: %m");
 
-        r = sd_event_add_io(c->event, NULL, poll_fd, EPOLLIN, on_monitor_ringbuf_io, c->rb);
+        r = sd_event_add_io(c->event, /* ret= */ NULL, poll_fd, EPOLLIN, on_monitor_ringbuf_io, c->rb);
         if (r < 0)
                 return log_error_errno(r, "Failed to add ring buffer poll fd to event loop: %m");
 
@@ -1797,8 +1998,8 @@ static int verb_monitor(int argc, char *argv[], uintptr_t _data, void *userdata)
 
         c.event = event;
 
-        (void) sd_event_add_signal(event, NULL, SIGTERM|SD_EVENT_SIGNAL_PROCMASK, /* callback= */ NULL, /* userdata= */ NULL);
-        (void) sd_event_add_signal(event, NULL, SIGINT|SD_EVENT_SIGNAL_PROCMASK, /* callback= */ NULL, /* userdata= */ NULL);
+        (void) sd_event_add_signal(event, /* ret= */ NULL, SIGTERM|SD_EVENT_SIGNAL_PROCMASK, /* callback= */ NULL, /* userdata= */ NULL);
+        (void) sd_event_add_signal(event, /* ret= */ NULL, SIGINT|SD_EVENT_SIGNAL_PROCMASK, /* callback= */ NULL, /* userdata= */ NULL);
 
         r = sd_varlink_connect_address(&link, "/run/systemd/io.systemd.VarlinkMonitor");
         if (r < 0)
@@ -1871,6 +2072,9 @@ static int run(int argc, char *argv[]) {
         r = parse_argv(argc, argv, &args);
         if (r <= 0)
                 return r;
+
+        if (arg_polkit_action && !streq_ptr(args[0], "serve"))
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "--polkit-action= is only supported with the 'serve' verb.");
 
         return dispatch_verb(args, NULL);
 }

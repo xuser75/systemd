@@ -18,6 +18,7 @@
 #include "fd-util.h"
 #include "fileio.h"
 #include "format-util.h"
+#include "fs-util.h"
 #include "hashmap.h"
 #include "hostname-util.h"
 #include "id128-util.h"
@@ -689,7 +690,7 @@ static int next_for_match(
                 LIST_FOREACH(matches, i, m->matches) {
                         uint64_t cp;
 
-                        r = next_for_match(j, i, f, after_offset, direction, NULL, &cp);
+                        r = next_for_match(j, i, f, after_offset, direction, /* ret= */ NULL, &cp);
                         if (r < 0)
                                 return r;
                         else if (r > 0) {
@@ -711,7 +712,7 @@ static int next_for_match(
                 if (!m->matches)
                         return 0;
 
-                r = next_for_match(j, m->matches, f, after_offset, direction, NULL, &np);
+                r = next_for_match(j, m->matches, f, after_offset, direction, /* ret= */ NULL, &np);
                 if (r <= 0)
                         return r;
 
@@ -721,7 +722,7 @@ static int next_for_match(
                 LIST_LOOP_BUT_ONE(matches, i, m->matches, last_moved) {
                         uint64_t cp;
 
-                        r = next_for_match(j, i, f, np, direction, NULL, &cp);
+                        r = next_for_match(j, i, f, np, direction, /* ret= */ NULL, &cp);
                         if (r <= 0)
                                 return r;
 
@@ -816,7 +817,7 @@ static int move_by_boot(
                 r = journal_file_move_to_entry_by_monotonic(f, boot_id,
                                                             direction == DIRECTION_DOWN ? USEC_INFINITY : 0,
                                                             direction == DIRECTION_DOWN ? DIRECTION_UP : DIRECTION_DOWN,
-                                                            NULL, &p);
+                                                            /* ret_object= */ NULL, &p);
                 if (r <= 0)
                         return r;
 
@@ -922,7 +923,7 @@ static int find_location_for_match(
                 LIST_FOREACH(matches, i, m->matches) {
                         uint64_t cp;
 
-                        r = find_location_for_match(j, i, f, direction, NULL, &cp);
+                        r = find_location_for_match(j, i, f, direction, /* ret= */ NULL, &cp);
                         if (r < 0)
                                 return r;
                         else if (r > 0) {
@@ -959,7 +960,7 @@ static int find_location_for_match(
                 LIST_FOREACH(matches, i, m->matches) {
                         uint64_t cp;
 
-                        r = find_location_for_match(j, i, f, direction, NULL, &cp);
+                        r = find_location_for_match(j, i, f, direction, /* ret= */ NULL, &cp);
                         if (r <= 0)
                                 return r;
 
@@ -1156,7 +1157,7 @@ static int real_journal_next(sd_journal *j, direction_t direction) {
                 JournalFile *new_file = NULL, *exact_match = NULL;
                 Object *o;
 
-                r = iterated_cache_get(j->files_cache, NULL, &files, &n_files);
+                r = iterated_cache_get(j->files_cache, /* res_keys= */ NULL, &files, &n_files);
                 if (r < 0)
                         return r;
 
@@ -1651,31 +1652,32 @@ static int add_any_file(
                         /* If there's a top-level fd defined make the path relative, explicitly, since otherwise
                          * openat() ignores the first argument. */
 
-                        fd = our_fd = openat(j->toplevel_fd, skip_leading_slash(path), O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+                        fd = our_fd = xopenat(j->toplevel_fd, skip_leading_slash(path), O_RDONLY|O_NONBLOCK);
                 else
-                        fd = our_fd = open(path, O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+                        fd = our_fd = xopenat(AT_FDCWD, path, O_RDONLY|O_NONBLOCK);
                 if (fd < 0) {
-                        r = log_debug_errno(errno, "Failed to open journal file %s: %m", path);
+                        r = log_debug_errno(fd, "Failed to open journal file %s: %m", path);
                         goto error;
                 }
 
-                r = fd_nonblock(fd, false);
+                r = fd_nonblock(fd, /* nonblock= */ false);
                 if (r < 0) {
-                        r = log_debug_errno(errno, "Failed to turn off O_NONBLOCK for %s: %m", path);
+                        log_debug_errno(r, "Failed to turn off O_NONBLOCK for %s: %m", path);
                         goto error;
                 }
 
                 r = fd_get_path(fd, &resolved_path);
                 if (r < 0) {
-                        r = log_debug_errno(r, "Failed to resolve path '%s': %m", path);
+                        log_debug_errno(r, "Failed to resolve path '%s': %m", path);
                         goto error;
                 }
 
                 path = resolved_path;
         }
 
-        if (fstat(fd, &st) < 0) {
-                r = log_debug_errno(errno, "Failed to fstat %s: %m", path ?: "fd");
+        r = RET_NERRNO(fstat(fd, &st));
+        if (r < 0) {
+                log_debug_errno(r, "Failed to fstat %s: %m", path ?: "fd");
                 goto error;
         }
 
@@ -1709,12 +1711,12 @@ static int add_any_file(
         }
 
         if (ordered_hashmap_size(j->files) >= JOURNAL_FILES_MAX) {
-                r = log_debug_errno(SYNTHETIC_ERRNO(ETOOMANYREFS),
-                                    "Too many open journal files, not adding %s.", path ?: "fd");
+                log_debug("Too many open journal files, not adding %s.", path ?: "fd");
+                r = -ETOOMANYREFS;
                 goto error;
         }
 
-        r = journal_file_open(fd, path, O_RDONLY, 0, 0, 0, NULL, j->mmap, NULL, &f);
+        r = journal_file_open(fd, path, O_RDONLY, /* file_flags= */ 0, /* mode= */ 0, /* compress_threshold_bytes= */ 0, /* metrics= */ NULL, j->mmap, /* template= */ NULL, &f);
         if (r < 0) {
                 log_debug_errno(r, "Failed to open journal file %s: %m", path ?: "from fd");
                 goto error;
@@ -1967,7 +1969,7 @@ static int directory_open(sd_journal *j, const char *path, DIR **ret) {
         else
                 /* Open the specified directory relative to the toplevel fd. Enforce that the path specified is
                  * relative, by dropping the initial slash */
-                d = xopendirat(j->toplevel_fd, skip_leading_slash(path), 0);
+                d = xopendirat(j->toplevel_fd, skip_leading_slash(path), /* flags= */ 0);
         if (!d)
                 return -errno;
 
@@ -2104,10 +2106,9 @@ static void directory_watch(sd_journal *j, Directory *m, int fd, uint32_t mask) 
                 return;
 
         m->wd = inotify_add_watch_fd(j->inotify_fd, fd, mask);
-        if (m->wd < 0) {
-                log_debug_errno(m->wd, "Failed to watch journal directory '%s', ignoring: %m", m->path);
-                return;
-        }
+        if (m->wd < 0)
+                return (void) log_debug_errno(m->wd, "Failed to watch journal directory '%s', ignoring: %m",
+                                              m->path);
 
         r = hashmap_ensure_put(&j->directories_by_wd, &directories_by_wd_hash_ops, INT_TO_PTR(m->wd), m);
         if (r < 0) {
@@ -2153,7 +2154,7 @@ static int add_directory(
         if (dirname &&
             (!(FLAGS_SET(j->flags, SD_JOURNAL_ALL_NAMESPACES) ||
                dirname_has_namespace(dirname, j->namespace) > 0 ||
-               (FLAGS_SET(j->flags, SD_JOURNAL_INCLUDE_DEFAULT_NAMESPACE) && dirname_has_namespace(dirname, NULL) > 0))))
+               (FLAGS_SET(j->flags, SD_JOURNAL_INCLUDE_DEFAULT_NAMESPACE) && dirname_has_namespace(dirname, /* namespace= */ NULL) > 0))))
                 return 0;
 
         r = directory_open(j, path, &d);
@@ -2281,10 +2282,10 @@ static int add_search_paths(sd_journal *j) {
          * what's actually accessible, and ignore the rest. */
 
         NULSTR_FOREACH(p, search_paths)
-                (void) add_root_directory(j, p, true);
+                (void) add_root_directory(j, p, /* missing_ok= */ true);
 
         if (!(j->flags & SD_JOURNAL_LOCAL_ONLY))
-                (void) add_root_directory(j, "/var/log/journal/remote", true);
+                (void) add_root_directory(j, "/var/log/journal/remote", /* missing_ok= */ true);
 
         return 0;
 }
@@ -2306,7 +2307,7 @@ static int add_current_paths(sd_journal *j) {
                 if (r < 0)
                         return r;
 
-                r = add_directory(j, dir, NULL);
+                r = add_directory(j, dir, /* dirname= */ NULL);
                 if (r < 0)
                         return r;
         }
@@ -2388,7 +2389,7 @@ _public_ int sd_journal_open_namespace(sd_journal **ret, const char *name_space,
         assert_return(ret, -EINVAL);
         assert_return((flags & ~OPEN_ALLOWED_FLAGS) == 0, -EINVAL);
 
-        j = journal_new(flags, NULL, name_space);
+        j = journal_new(flags, /* path= */ NULL, name_space);
         if (!j)
                 return -ENOMEM;
 
@@ -2401,7 +2402,7 @@ _public_ int sd_journal_open_namespace(sd_journal **ret, const char *name_space,
 }
 
 _public_ int sd_journal_open(sd_journal **ret, int flags) {
-        return sd_journal_open_namespace(ret, NULL, flags);
+        return sd_journal_open_namespace(ret, /* name_space= */ NULL, flags);
 }
 
 #define OPEN_CONTAINER_ALLOWED_FLAGS                    \
@@ -2421,7 +2422,7 @@ _public_ int sd_journal_open_container(sd_journal **ret, const char *machine, in
         assert_return(machine, -EINVAL);
         assert_return(ret, -EINVAL);
         assert_return((flags & ~OPEN_CONTAINER_ALLOWED_FLAGS) == 0, -EINVAL);
-        assert_return(hostname_is_valid(machine, 0), -EINVAL);
+        assert_return(hostname_is_valid(machine, /* flags= */ 0), -EINVAL);
 
         p = strjoina("/run/systemd/machines/", machine);
         r = parse_env_file(NULL, p,
@@ -2437,7 +2438,7 @@ _public_ int sd_journal_open_container(sd_journal **ret, const char *machine, in
         if (!streq_ptr(class, "container"))
                 return -EIO;
 
-        j = journal_new(flags, root, NULL);
+        j = journal_new(flags, root, /* namespace= */ NULL);
         if (!j)
                 return -ENOMEM;
 
@@ -2463,14 +2464,14 @@ _public_ int sd_journal_open_directory(sd_journal **ret, const char *path, int f
         assert_return(path, -EINVAL);
         assert_return((flags & ~OPEN_DIRECTORY_ALLOWED_FLAGS) == 0, -EINVAL);
 
-        j = journal_new(flags, path, NULL);
+        j = journal_new(flags, path, /* namespace= */ NULL);
         if (!j)
                 return -ENOMEM;
 
         if (flags & SD_JOURNAL_OS_ROOT)
                 r = add_search_paths(j);
         else
-                r = add_root_directory(j, path, false);
+                r = add_root_directory(j, path, /* missing_ok= */ false);
         if (r < 0)
                 return r;
 
@@ -2488,7 +2489,7 @@ _public_ int sd_journal_open_files(sd_journal **ret, const char **paths, int fla
         assert_return(ret, -EINVAL);
         assert_return((flags & ~OPEN_FILES_ALLOWED_FLAGS) == 0, -EINVAL);
 
-        j = journal_new(flags, NULL, NULL);
+        j = journal_new(flags, /* path= */ NULL, /* namespace= */ NULL);
         if (!j)
                 return -ENOMEM;
 
@@ -2525,7 +2526,7 @@ _public_ int sd_journal_open_directory_fd(sd_journal **ret, int fd, int flags) {
                 return r;
 
         take_fd = FLAGS_SET(flags, SD_JOURNAL_TAKE_DIRECTORY_FD);
-        j = journal_new(flags & ~SD_JOURNAL_TAKE_DIRECTORY_FD, NULL, NULL);
+        j = journal_new(flags & ~SD_JOURNAL_TAKE_DIRECTORY_FD, /* path= */ NULL, /* namespace= */ NULL);
         if (!j)
                 return -ENOMEM;
 
@@ -2534,7 +2535,7 @@ _public_ int sd_journal_open_directory_fd(sd_journal **ret, int fd, int flags) {
         if (flags & SD_JOURNAL_OS_ROOT)
                 r = add_search_paths(j);
         else
-                r = add_root_directory(j, NULL, false);
+                r = add_root_directory(j, NULL, /* missing_ok= */ false);
         if (r < 0)
                 return r;
 
@@ -2556,7 +2557,7 @@ _public_ int sd_journal_open_files_fd(sd_journal **ret, int fds[], unsigned n_fd
         assert_return(n_fds > 0, -EBADF);
         assert_return((flags & ~OPEN_FILES_FD_ALLOWED_FLAGS) == 0, -EINVAL);
 
-        j = journal_new(flags, NULL, NULL);
+        j = journal_new(flags, /* path= */ NULL, /* namespace= */ NULL);
         if (!j)
                 return -ENOMEM;
 
@@ -2627,6 +2628,8 @@ _public_ void sd_journal_close(sd_journal *j) {
 
         set_free(j->exclude_syslog_identifiers);
 
+        catalog_file_free(j->catalog);
+
         free(j->path);
         free(j->prefix);
         free(j->namespace);
@@ -2653,7 +2656,7 @@ static int journal_file_entry_get_machine_id(JournalFile *f, Object *o, uint64_t
                 size_t l;
 
                 r = journal_file_entry_field_payload(f, o, offset, i, "_MACHINE_ID", STRLEN("_MACHINE_ID"),
-                                                     SIZE_MAX, &d, &l);
+                                                     &d, &l);
                 if (r == 0)
                         continue;
                 if (ERRNO_IS_NEG_JOURNAL_CORRUPTION(r)) {
@@ -2926,7 +2929,14 @@ static bool field_is_valid(const char *field) {
         return true;
 }
 
-_public_ int sd_journal_get_data(sd_journal *j, const char *field, const void **ret_data, size_t *ret_size) {
+static int journal_get_data(
+                sd_journal *j,
+                const char *field,
+                sd_journal_data_flags_t flags,
+                int fd,
+                const void **ret_data,
+                size_t *ret_size) {
+
         JournalFile *f;
         size_t field_length;
         Object *o;
@@ -2959,8 +2969,9 @@ _public_ int sd_journal_get_data(sd_journal *j, const char *field, const void **
                 const void *d;
                 size_t l;
 
-                r = journal_file_entry_field_payload(f, o, f->current_offset, i, field, field_length, j->data_threshold,
-                                                     ret_data ? &d : NULL, ret_size ? &l : NULL);
+                r = journal_file_entry_field_payload_full(
+                                f, o, f->current_offset, i, field, field_length,
+                                flags, fd, ret_data ? &d : NULL, ret_size ? &l : NULL);
                 if (r == 0)
                         continue;
                 if (ERRNO_IS_NEG_JOURNAL_CORRUPTION(r)) {
@@ -2979,6 +2990,17 @@ _public_ int sd_journal_get_data(sd_journal *j, const char *field, const void **
         }
 
         return -ENOENT;
+}
+
+_public_ int sd_journal_get_data(sd_journal *j, const char *field, const void **ret_data, size_t *ret_size) {
+        return journal_get_data(j, field, /* flags= */ 0, /* fd= */ -EBADF, ret_data, ret_size);
+}
+
+_public_ int sd_journal_get_data_to_fd(sd_journal *j, const char *field, sd_journal_data_flags_t flags, int fd, size_t *ret_size) {
+        assert_return(fd >= 0, -EBADF);
+        assert_return((flags & ~SD_JOURNAL_DATA_SKIP_FIELD) == 0, -EINVAL);
+
+        return journal_get_data(j, field, flags, fd, /* ret_data= */ NULL, ret_size);
 }
 
 _public_ int sd_journal_enumerate_data(sd_journal *j, const void **ret_data, size_t *ret_size) {
@@ -3014,7 +3036,6 @@ _public_ int sd_journal_enumerate_data(sd_journal *j, const void **ret_data, siz
                 r = journal_file_entry_field_payload(
                                 f, o, f->current_offset, j->current_field,
                                 /* field= */ NULL, /* field_length= */ 0,
-                                j->data_threshold,
                                 &d, &l);
                 if (ERRNO_IS_NEG_JOURNAL_CORRUPTION(r)) {
                         log_debug_errno(r, "Entry item %"PRIu64" data object is bad, skipping over it: %m", j->current_field);
@@ -3065,10 +3086,10 @@ static int reiterate_all_paths(sd_journal *j) {
                 return add_search_paths(j);
 
         if (j->toplevel_fd >= 0)
-                return add_root_directory(j, NULL, false);
+                return add_root_directory(j, NULL, /* missing_ok= */ false);
 
         if (j->path)
-                return add_root_directory(j, j->path, true);
+                return add_root_directory(j, j->path, /* missing_ok= */ true);
 
         return add_search_paths(j);
 }
@@ -3505,7 +3526,7 @@ static int unique_next_in_file(sd_journal *j, size_t k, const void **ret_data, s
 
         /* Proceed to next data object in the field's linked list */
         if (j->unique_offset == 0) {
-                r = journal_file_find_field_object(f, j->unique_field, k, &o, NULL);
+                r = journal_file_find_field_object(f, j->unique_field, k, &o, /* ret_offset= */ NULL);
                 if (r < 0)
                         return r;
 
@@ -3521,7 +3542,8 @@ static int unique_next_in_file(sd_journal *j, size_t k, const void **ret_data, s
         if (j->unique_offset == 0)
                 return 0;
 
-        r = journal_file_data_payload_pinned(f, j->unique_offset, NULL, 0, j->data_threshold, ret_data, ret_size);
+        r = journal_file_data_payload_pinned(f, j->unique_offset, /* field= */ NULL, /* field_length= */ 0,
+                                             ret_data, ret_size);
         if (r < 0)
                 return r;
 
@@ -3786,11 +3808,35 @@ static char *lookup_field(const char *field, void *userdata) {
         return strndup((const char*) data + d, size - d);
 }
 
+static int journal_get_catalog_file(sd_journal *j, CatalogFile **ret) {
+        int r;
+
+        assert(j);
+        assert(ret);
+
+        if (j->catalog) {
+                *ret = j->catalog;
+                return 0;
+        }
+
+        if (j->catalog_error < 0)
+                return j->catalog_error;
+
+        r = catalog_file_open(secure_getenv("SYSTEMD_CATALOG") ?: CATALOG_DATABASE, &j->catalog);
+        if (r < 0)
+                return (j->catalog_error = r);
+
+        *ret = j->catalog;
+        return 0;
+}
+
 _public_ int sd_journal_get_catalog(sd_journal *j, char **ret) {
         const void *data;
         size_t size;
         sd_id128_t id;
-        _cleanup_free_ char *text = NULL, *cid = NULL;
+        _cleanup_free_ char *cid = NULL;
+        CatalogFile *c;
+        const char *text;
         char *t;
         int r;
 
@@ -3810,7 +3856,11 @@ _public_ int sd_journal_get_catalog(sd_journal *j, char **ret) {
         if (r < 0)
                 return r;
 
-        r = catalog_get(secure_getenv("SYSTEMD_CATALOG") ?: CATALOG_DATABASE, id, &text);
+        r = journal_get_catalog_file(j, &c);
+        if (r < 0)
+                return r;
+
+        r = catalog_file_lookup(c, id, &text);
         if (r < 0)
                 return r;
 

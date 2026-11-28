@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include "sd-bus.h"
+#include "sd-event.h"
 
 #include "alloc-util.h"
 #include "bus-common-errors.h"
@@ -16,8 +17,20 @@
 
 typedef struct WaitForItem {
         BusWaitForUnits *parent;
-
         BusWaitForUnitsFlags flags;
+
+        /* Set if we saw a UnitRemoved signal for this unit while the service manager was reloading, and
+         * haven't verified yet whether it came back after the reload finished. */
+        bool removed;
+
+        /* Set if we should query the unit's properties again once the service manager finished reloading,
+         * because we might have missed state changes in the meantime. */
+        bool requery;
+
+        /* Set while the PropertiesChanged match installation resp. the GetAll() query are in progress, see
+         * BusWaitForUnits.n_pending */
+        bool pending_match;
+        bool pending_query;
 
         char *name;
         char *bus_path;
@@ -39,19 +52,6 @@ typedef struct WaitForItem {
         char *clean_result;
         char *live_mount_result;
 
-        /* Set if we saw a UnitRemoved signal for this unit while the service manager was reloading, and
-         * haven't verified yet whether it came back after the reload finished. */
-        bool removed:1;
-
-        /* Set if we should query the unit's properties again once the service manager finished reloading,
-         * because we might have missed state changes in the meantime. */
-        bool requery:1;
-
-        /* Set while the PropertiesChanged match installation resp. the GetAll() query are in progress, see
-         * BusWaitForUnits.n_pending */
-        bool pending_match:1;
-        bool pending_query:1;
-
         UnitResult result;
 } WaitForItem;
 
@@ -63,19 +63,26 @@ typedef struct BusWaitForUnits {
         sd_bus_slot *slot_reloading;
         sd_bus_slot *slot_name_owner_changed;
 
-        Hashmap *items;
+        sd_event *event;
 
-        BusWaitForUnitsState state;
-        bool has_failed:1;
-        bool subscribed:1;  /* We successfully called Subscribe(), hence we should Unsubscribe() when done */
-        bool reloading:1;   /* The service manager is currently reloading/reexecuting */
-        bool ready:1;       /* All asynchronous setup operations completed, and the ready callback was invoked */
-        bool setup_failed:1; /* Installing a signal match or Subscribe() failed, hence we cannot guarantee to notice all state changes */
+        Hashmap *items;
 
         /* Number of asynchronous setup operations (signal match installations, Subscribe(), initial GetAll()
          * queries) that are still in progress. Once this drops to zero we consider ourselves fully set up,
          * i.e. we'll get told about any relevant change from then on, and invoke the ready callback. */
         unsigned n_pending;
+
+        BusWaitForUnitsState state;
+        bool has_failed;
+        bool subscribed;   /* We successfully called Subscribe(), hence we should Unsubscribe() when done */
+        bool reloading;    /* The service manager is currently reloading/reexecuting */
+        bool ready;        /* All asynchronous setup operations completed, and the ready callback was invoked */
+        bool setup_failed; /* Installing a signal match or Subscribe() failed, hence we cannot guarantee to
+                            * notice all state changes */
+        bool disconnected; /* Set by match_disconnected(), even if bus_wait_for_units_run() has not been
+                            * entered (yet), e.g. because the bus is still being pumped by the caller for
+                            * other purposes */
+
         bus_wait_for_units_ready_callback_t ready_callback;
         void *ready_userdata;
 } BusWaitForUnits;
@@ -101,9 +108,6 @@ static void bus_wait_for_units_pending_dec(BusWaitForUnits *d) {
         if (d->n_pending > 0 || d->ready)
                 return;
 
-        if (!d->bus) /* Disconnected or being torn down? Then don't bother. */
-                return;
-
         if (d->setup_failed) /* We cannot guarantee to notice all state changes, hence never claim we do */
                 return;
 
@@ -123,14 +127,14 @@ static WaitForItem* wait_for_item_free(WaitForItem *item) {
                 if (FLAGS_SET(item->flags, BUS_WAIT_REFFED) && item->bus_path && item->parent->bus) {
                         r = sd_bus_call_method_async(
                                         item->parent->bus,
-                                        NULL,
+                                        /* ret_slot= */ NULL,
                                         "org.freedesktop.systemd1",
                                         item->bus_path,
                                         "org.freedesktop.systemd1.Unit",
                                         "Unref",
-                                        NULL,
-                                        NULL,
-                                        NULL);
+                                        /* callback= */ NULL,
+                                        /* userdata= */ NULL,
+                                        /* types= */ NULL);
                         if (r < 0)
                                 log_debug_errno(r, "Failed to drop reference to unit %s, ignoring: %m", item->bus_path);
                 }
@@ -185,10 +189,9 @@ static void bus_wait_for_units_clear(BusWaitForUnits *d) {
         d->slot_unit_removed = sd_bus_slot_unref(d->slot_unit_removed);
         d->slot_reloading = sd_bus_slot_unref(d->slot_reloading);
         d->slot_name_owner_changed = sd_bus_slot_unref(d->slot_name_owner_changed);
-        d->bus = sd_bus_unref(d->bus);
 
         while ((item = hashmap_first(d->items)))
-                call_unit_callback_and_wait(d, item, false);
+                call_unit_callback_and_wait(d, item, /* good= */ false);
 
         d->items = hashmap_free(d->items);
 }
@@ -200,28 +203,50 @@ static int match_disconnected(sd_bus_message *m, void *userdata, sd_bus_error *r
 
         log_warning("D-Bus connection terminated while waiting for unit.");
 
+        d->disconnected = true;
         bus_wait_for_units_clear(d);
         sd_bus_close(sd_bus_message_get_bus(m));
 
-        return 0;
+        if (!d->event) /* bus_wait_for_units_run() has not been entered (yet)? Nothing to exit then. */
+                return 0;
+
+        return sd_event_exit(d->event, -ECONNRESET);
 }
 
-static bool bus_wait_for_units_is_ready(BusWaitForUnits *d) {
+static void bus_wait_for_units_unsubscribe(BusWaitForUnits *d) {
+        int r;
+
         assert(d);
 
-        if (!d->bus) /* Disconnected? */
-                return true;
+        if (!d->bus || !d->subscribed)
+                return;
 
-        return hashmap_isempty(d->items);
+        d->subscribed = false;
+
+        r = bus_call_method_async(
+                        d->bus,
+                        /* ret_slot= */ NULL,
+                        bus_systemd_mgr,
+                        "Unsubscribe",
+                        /* callback= */ NULL,
+                        /* userdata= */ NULL,
+                        /* types= */ NULL);
+        if (r < 0)
+                log_debug_errno(r, "Failed to unsubscribe from service manager signals, ignoring: %m");
 }
 
 static void bus_wait_for_units_check_ready(BusWaitForUnits *d) {
         assert(d);
 
-        if (!bus_wait_for_units_is_ready(d))
+        if (!hashmap_isempty(d->items))
                 return;
 
+        bus_wait_for_units_unsubscribe(d);
+
         d->state = d->has_failed ? BUS_WAIT_FAILURE : BUS_WAIT_SUCCESS;
+
+        if (d->event)
+                (void) sd_event_exit(d->event, /* code= */ 0);
 }
 
 static void wait_for_item_fail(WaitForItem *item) {
@@ -232,7 +257,7 @@ static void wait_for_item_fail(WaitForItem *item) {
 
         d->has_failed = true;
 
-        call_unit_callback_and_wait(d, item, false);
+        call_unit_callback_and_wait(d, item, /* good= */ false);
         bus_wait_for_units_check_ready(d);
 }
 
@@ -249,7 +274,7 @@ static void bus_wait_for_units_setup_failed(BusWaitForUnits *d) {
         d->has_failed = true;
 
         while ((item = hashmap_first(d->items)))
-                call_unit_callback_and_wait(d, item, false);
+                call_unit_callback_and_wait(d, item, /* good= */ false);
 
         bus_wait_for_units_check_ready(d);
 }
@@ -364,7 +389,7 @@ static void wait_for_item_check_ready(WaitForItem *item) {
                 return;
         }
 
-        call_unit_callback_and_wait(d, item, true);
+        call_unit_callback_and_wait(d, item, /* good= */ true);
         bus_wait_for_units_check_ready(d);
 }
 
@@ -454,7 +479,11 @@ static int wait_for_item_parse_properties(WaitForItem *item, sd_bus_message *m) 
         assert(item);
         assert(m);
 
-        r = bus_message_map_all_properties(m, map, BUS_MAP_STRDUP, NULL, item);
+        /* LoadState is a constant property, hence it is only contained in the reply to GetAll(), but never in
+         * PropertiesChanged signals. */
+        bool had_load_state = item->load_state;
+
+        r = bus_message_map_all_properties(m, map, BUS_MAP_STRDUP, /* reterr_error= */ NULL, item);
         if (r < 0)
                 return r;
 
@@ -478,6 +507,28 @@ static int wait_for_item_parse_properties(WaitForItem *item, sd_bus_message *m) 
                 }
 
                 item->removed = false;
+        }
+
+        if (!had_load_state && streq_ptr(item->load_state, "not-found")) {
+                /* The unit did not exist from the beginning. Treat it as terminated successfully. */
+                log_debug("Unit %s is not loaded.", item->name);
+
+                /* No result is collected for a unit that does not exist. Hence, create a fake result that
+                 * only contains the load state, and pass it to the callback, so that the caller can tell
+                 * that the unit does not exist. */
+                if (FLAGS_SET(item->flags, BUS_WAIT_COLLECT_RESULT)) {
+                        r = free_and_strdup(&item->result.load_state, item->load_state);
+                        if (r < 0) {
+                                log_oom_debug();
+                                wait_for_item_fail(item);
+                                return 0;
+                        }
+                }
+
+                BusWaitForUnits *d = ASSERT_PTR(item->parent);
+                call_unit_callback_and_wait(d, item, /* good= */ true);
+                bus_wait_for_units_check_ready(d);
+                return 0;
         }
 
         wait_for_item_check_ready(item);
@@ -799,10 +850,10 @@ int bus_wait_for_units_new(sd_bus *bus, BusWaitForUnits **ret) {
                         bus,
                         &d->slot_disconnected,
                         "org.freedesktop.DBus.Local",
-                        NULL,
+                        /* path= */ NULL,
                         "org.freedesktop.DBus.Local",
                         "Disconnected",
-                        match_disconnected, NULL, d);
+                        match_disconnected, /* install_callback= */ NULL, d);
         if (r < 0)
                 return r;
 
@@ -860,7 +911,7 @@ int bus_wait_for_units_new(sd_bus *bus, BusWaitForUnits **ret) {
         /* The Reloading signal is only sent to subscribed clients on the API bus, hence subscribe. (The
          * UnitRemoved signal is also sent to clients holding a reference on the unit, which we always do,
          * but subscribing covers it too.) */
-        r = bus_call_method_async(bus, &d->slot_subscribe, bus_systemd_mgr, "Subscribe", on_subscribe, d, NULL);
+        r = bus_call_method_async(bus, &d->slot_subscribe, bus_systemd_mgr, "Subscribe", on_subscribe, d, /* types= */ NULL);
         if (r < 0)
                 return r;
         bus_wait_for_units_pending_inc(d);
@@ -885,18 +936,13 @@ void bus_wait_for_units_set_ready_callback(
 }
 
 BusWaitForUnits* bus_wait_for_units_free(BusWaitForUnits *d) {
-        int r;
-
         if (!d)
                 return NULL;
 
-        if (d->subscribed && d->bus) {
-                r = bus_call_method_async(d->bus, NULL, bus_systemd_mgr, "Unsubscribe", NULL, NULL, NULL);
-                if (r < 0)
-                        log_debug_errno(r, "Failed to unsubscribe from service manager signals, ignoring: %m");
-        }
-
+        bus_wait_for_units_unsubscribe(d);
         bus_wait_for_units_clear(d);
+        sd_bus_unref(d->bus);
+        sd_event_unref(d->event);
 
         return mfree(d);
 }
@@ -947,14 +993,14 @@ int bus_wait_for_units_add_unit(
         if (!FLAGS_SET(item->flags, BUS_WAIT_REFFED)) {
                 r = sd_bus_call_method_async(
                                 d->bus,
-                                NULL,
+                                /* ret_slot= */ NULL,
                                 "org.freedesktop.systemd1",
                                 item->bus_path,
                                 "org.freedesktop.systemd1.Unit",
                                 "Ref",
-                                NULL,
-                                NULL,
-                                NULL);
+                                /* callback= */ NULL,
+                                /* userdata= */ NULL,
+                                /* types= */ NULL);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to add reference to unit %s: %m", unit);
 
@@ -998,29 +1044,64 @@ int bus_wait_for_units_add_unit(
         return 1;
 }
 
-int bus_wait_for_units_run(BusWaitForUnits *d) {
+static int on_timeout(sd_event_source *s, uint64_t usec, void *userdata) {
+        BusWaitForUnits *d = ASSERT_PTR(userdata);
+
+        bus_wait_for_units_clear(d);
+        bus_wait_for_units_unsubscribe(d);
+
+        return sd_event_exit(sd_event_source_get_event(s), -ETIME);
+}
+
+int bus_wait_for_units_run(BusWaitForUnits *d, usec_t timeout_usec) {
         int r;
 
         assert(d);
+        assert(d->bus);
 
-        while (d->state == BUS_WAIT_RUNNING) {
+        if (d->disconnected) /* Bus already dropped before we even got here? */
+                return -ECONNRESET;
 
-                r = sd_bus_process(d->bus, NULL);
+        if (hashmap_isempty(d->items)) /* Nothing to wait for? */
+                return d->has_failed ? BUS_WAIT_FAILURE : BUS_WAIT_SUCCESS;
+
+        if (d->state != BUS_WAIT_RUNNING)
+                return -ESTALE;
+
+        if (sd_bus_get_event(d->bus))
+                return -EBUSY;
+
+        assert(!d->event);
+        r = sd_event_new(&d->event);
+        if (r < 0)
+                return r;
+
+        if (timeout_usec != USEC_INFINITY) {
+                _cleanup_(sd_event_source_unrefp) sd_event_source *s = NULL;
+
+                r = sd_event_add_time_relative(
+                                d->event, &s,
+                                CLOCK_MONOTONIC, timeout_usec, /* accuracy= */ 0,
+                                on_timeout, d);
                 if (r < 0)
                         return r;
-                if (r > 0)
-                        continue;
 
-                r = sd_bus_wait(d->bus, UINT64_MAX);
+                (void) sd_event_source_set_description(s, "bus-wait-for-units-timer");
+
+                r = sd_event_source_set_floating(s, true);
                 if (r < 0)
                         return r;
         }
 
-        return d->state;
-}
+        r = sd_bus_attach_event(d->bus, d->event, SD_EVENT_PRIORITY_NORMAL);
+        if (r < 0)
+                return r;
 
-BusWaitForUnitsState bus_wait_for_units_state(BusWaitForUnits *d) {
-        assert(d);
+        r = sd_event_loop(d->event);
+        if (r >= 0)
+                r = d->state;
 
-        return d->state;
+        (void) sd_bus_detach_event(d->bus);
+
+        return r;
 }

@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,29 @@ FailureAction=exit
 [Service]
 ExecStart=false
 '''
+
+
+SMBIOS_TYPE0 = (
+    struct.pack(
+        '<BBHBBHBBQBBBBBB',
+        0,  # Type 0: BIOS Information
+        24,  # Length of the formatted section
+        0,  # Handle
+        0,  # Vendor string
+        0,  # BIOS version string
+        0xE800,  # BIOS starting address segment
+        0,  # BIOS release date string
+        0,  # BIOS ROM size
+        0x08,  # BIOS characteristics: not supported
+        0,  # BIOS characteristics extension byte 1
+        0x0C,  # BIOS characteristics extension byte 2: TCD/SVVP and UEFI, but not VM
+        0,  # System BIOS major release
+        0,  # System BIOS minor release
+        0,  # Embedded controller major release
+        0,  # Embedded controller minor release
+    )
+    + b'\0\0'
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -384,6 +408,18 @@ def in_userns() -> bool:
         return False
 
 
+def host_is_vm() -> bool:
+    # systemd-detect-virt may be missing where the wrapper runs (a tools tree); x86 raises the cpuinfo
+    # flag under any hypervisor, elsewhere assume bare metal.
+    detect = shutil.which('systemd-detect-virt')
+    if detect:
+        return subprocess.run([detect, '--vm', '--quiet'], check=False).returncode == 0
+    try:
+        return 'hypervisor' in Path('/proc/cpuinfo').read_text()
+    except OSError:
+        return False
+
+
 def coco_host_type() -> Optional[str]:
     try:
         if Path('/sys/module/kvm_intel/parameters/tdx').read_text().strip() == 'Y':
@@ -402,9 +438,9 @@ def coco_host_type() -> Optional[str]:
 
 
 def coco_nspawn_args(coco_type: str) -> list[str]:
-    # systemd-nspawn args (appended after '--' in boot mode) that expose the devices vmspawn needs to
-    # launch a confidential guest from inside the boot-mode container.
-    binds = ['--bind=/dev/kvm', '--bind=/dev/vhost-vsock']
+    # systemd-nspawn args (appended after '--' in boot mode) that expose what a confidential guest needs
+    # beyond the KVM and vsock devices that come with --vm-images.
+    binds: list[str] = []
     if coco_type == 'sev-snp':
         binds += ['--bind=/dev/sev']
     # TDX guests obtain quotes via the host's Quote Generation Service; forward its socket if present.
@@ -516,6 +552,7 @@ def main() -> None:
     parser.add_argument('--skip', action=argparse.BooleanOptionalAction)
     parser.add_argument('--suppress-sync', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--tap', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--hide-hypervisor', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('mkosi_args', nargs='*')
     args = parser.parse_args()
 
@@ -558,11 +595,15 @@ def main() -> None:
     shell = bool(int(os.getenv('TEST_SHELL', '0')))
     summary = Summary.get(args)
 
-    # Keep list in sync with TEST-06-SELINUX.sh
-    if args.name == 'TEST-06-SELINUX' and summary.distribution not in ('centos', 'fedora', 'opensuse'):
-        exit_skip(args.tap, 'Skipping TEST-06-SELINUX, only enabled for CentOS/Fedora/openSUSE')
+    # Whether a human is interactively running this test, e.g. via 'meson test --interactive'.
+    # Both stdin and stdout must be connected to a terminal: meson always captures test stdout
+    # (e.g. to parse TAP output) unless run interactively, and while meson 1.5 and newer also
+    # redirect stdin from /dev/null, older versions, e.g. 1.3.2 as shipped by Ubuntu noble,
+    # inherit it from the invoking terminal, e.g. when run via 'mkosi box', which passes its
+    # own stdin through to the invoked command.
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
 
-    if shell and not sys.stdin.isatty():
+    if shell and not interactive:
         print(
             '--interactive must be passed to meson test to use TEST_SHELL=1',
             file=sys.stderr,
@@ -623,7 +664,7 @@ def main() -> None:
 
     journal_file.unlink(missing_ok=True)
 
-    if not sys.stdin.isatty():
+    if not interactive:
         dropin += textwrap.dedent(
             '''
             [Unit]
@@ -649,7 +690,7 @@ def main() -> None:
             '''
         )
 
-    if sys.stdin.isatty():
+    if interactive:
         dropin += textwrap.dedent(
             '''
             [Service]
@@ -671,10 +712,7 @@ def main() -> None:
 
     # Whenever possible, boot without an initrd. This requires the target distribution kernel to have the
     # necessary modules (virtio-blk, ext4) builtin.
-    if args.firmware == 'linux-noinitrd' and (summary.distribution, summary.release) not in (
-        ('fedora', 'rawhide'),
-        ('arch', 'rolling'),
-    ):
+    if args.firmware == 'linux-noinitrd' and summary.distribution not in ('fedora', 'arch'):
         firmware = 'linux'
     else:
         firmware = args.firmware
@@ -692,20 +730,53 @@ def main() -> None:
             sys.exit(f'TEST_BIND_DIRS entry is not a directory: {bind_dir}')
         bind_dirs_args += [f'--bind-ro={os.fspath(path)}:/work/{path.name}']
 
-    # Tests that launch nested VMs need the mkosi-built images, which are build outputs rather than
-    # installed test artifacts. Bind the output directory read-only into the boot-mode container at
-    # /work/vm-images on request, instead of mounting the whole build tree via RuntimeBuildSources.
-    vm_images_args: list[str] = []
-    if args.vm_images and not vm:
+    smbios_type0 = None
+    qemu_hide_hypervisor_args = None
+    if args.hide_hypervisor:
+        smbios_type0 = tempfile.NamedTemporaryFile(prefix='systemd-integration-test-smbios-')
+        smbios_type0.write(SMBIOS_TYPE0)
+        smbios_type0.flush()
+        qemu_hide_hypervisor_args = f'-smbios file={smbios_type0.name}'
+        if summary.architecture in ('x86', 'x86-64'):
+            qemu_hide_hypervisor_args = f'-cpu max,hypervisor=off {qemu_hide_hypervisor_args}'
+
+    # Tests that boot a full guest need the mkosi-built images, which are build outputs rather than
+    # installed test artifacts, and KVM for the guest. Make the output directory available at
+    # /work/vm-images on request: bound read-only into the boot-mode container together with the host's
+    # KVM and vsock device nodes, or shared into the VM as a runtime tree, where the guest runs on nested
+    # KVM. One level of nesting works, two don't: on a host that is itself a VM (CI runners), a guest
+    # inside the test VM never gets going.
+    vm_images_mkosi_args: list[str] = []
+    vm_images_nspawn_args: list[str] = []
+    if args.vm_images:
         output_dir = args.meson_build_dir / 'mkosi.output'
-        if output_dir.exists():
-            vm_images_args = [f'--bind-ro={os.fspath(output_dir)}:/work/vm-images']
-        else:
+        if not output_dir.exists():
             print(
                 f'--vm-images requested but {output_dir} does not exist (images not built?); '
                 f'/work/vm-images will be unavailable and tests depending on it will skip',
                 file=sys.stderr,
             )
+        elif vm:
+            if host_is_vm():
+                exit_skip(
+                    args.tap,
+                    f'{args.name} boots a guest inside the test VM, which needs a bare-metal host, skipping',
+                )
+            vm_images_mkosi_args = [f'--runtime-tree={os.fspath(output_dir)}:/work/vm-images']
+        else:
+            if not Path('/dev/kvm').exists():
+                exit_skip(args.tap, f'{args.name} needs /dev/kvm on the host to boot a guest, skipping')
+            if not Path('/dev/vhost-vsock').exists():
+                exit_skip(
+                    args.tap,
+                    f'{args.name} needs /dev/vhost-vsock (load the vhost_vsock module) for the guest '
+                    f'notify channel, skipping',
+                )
+            vm_images_nspawn_args = [
+                f'--bind-ro={os.fspath(output_dir)}:/work/vm-images',
+                '--bind=/dev/kvm',
+                '--bind=/dev/vhost-vsock',
+            ]
 
     # Coco needs to launch a real (L1) confidential guest, which requires the boot-mode nspawn on
     # a coco-capable bare-metal host. Nested QEMU VM (vm mode) won't work.
@@ -721,12 +792,8 @@ def main() -> None:
             exit_skip(
                 args.tap, f'Host does not provide coco={args.coco} (detected: {host}), skipping {args.name}'
             )
-        if not Path('/dev/vhost-vsock').exists():
-            exit_skip(
-                args.tap,
-                f'{args.name} needs /dev/vhost-vsock (load the vhost_vsock module) for the guest '
-                f'notify channel, skipping',
-            )
+        if not args.vm_images:
+            sys.exit(f'{args.name}: --coco needs --vm-images for the guest image and devices')
         coco_boot_args = coco_nspawn_args(host)
         # /sys/module/*/parameters isn't reliably readable inside the nspawn container, so hand the
         # resolved coco type to the test via the environment instead of making it re-detect.
@@ -754,12 +821,13 @@ def main() -> None:
                 '--credential', f'systemd.extra-unit.emergency-exit.service={shlex.quote(EMERGENCY_EXIT_SERVICE)}',
                 '--credential', f'systemd.unit-dropin.emergency.target={shlex.quote(EMERGENCY_EXIT_DROPIN)}',
             ]
-            if not sys.stdin.isatty()
+            if not interactive
             else []
         ),
         '--credential', f'systemd.unit-dropin.{args.unit}={shlex.quote(dropin)}',
         '--runtime-network=none',
         *([f'--qemu-args=-rtc base={rtc}'] if rtc else []),
+        *([f'--qemu-args={qemu_hide_hypervisor_args}'] if qemu_hide_hypervisor_args else []),
         *args.mkosi_args,
         '--firmware', firmware,
         *(['--kvm', 'no'] if int(os.getenv('TEST_NO_KVM', '0')) else []),
@@ -779,14 +847,15 @@ def main() -> None:
                         'systemd.crash_action=poweroff',
                         'loglevel=6',
                     ]
-                    if not sys.stdin.isatty()
+                    if not interactive
                     else []
                 ),
             ]
         ),
-        '--credential', f"journal.storage={'persistent' if sys.stdin.isatty() else args.storage}",
-        *(['--runtime-build-sources=no', '--register=no'] if not sys.stdin.isatty() else []),
+        '--credential', f"journal.storage={'persistent' if interactive else args.storage}",
+        *(['--runtime-build-sources=no', '--register=no'] if not interactive else []),
         *test_mkosi_args,
+        *vm_images_mkosi_args,
         'vm' if vm else 'boot',
         *(
             [
@@ -807,7 +876,7 @@ def main() -> None:
                     else []
                 ),
                 *bind_dirs_args,
-                *vm_images_args,
+                *vm_images_nspawn_args,
                 *coco_boot_args,
             ]
             if not vm

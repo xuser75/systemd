@@ -96,6 +96,7 @@ enum ENUM_TYPE_S64(sd_varlink_field_flags_t);
 enum ENUM_TYPE_S64(sd_varlink_idl_format_flags_t);
 enum ENUM_TYPE_S64(sd_varlink_reply_flags_t);
 enum ENUM_TYPE_S64(sd_varlink_server_flags_t);
+enum ENUM_TYPE_S64(sd_varlink_server_claim_flags_t);
 enum ENUM_TYPE_S64(sd_varlink_invocation_flags_t);
 
 typedef enum sd_varlink_method_flags_t sd_varlink_method_flags_t;
@@ -107,6 +108,7 @@ typedef enum sd_varlink_field_flags_t sd_varlink_field_flags_t;
 typedef enum sd_varlink_idl_format_flags_t sd_varlink_idl_format_flags_t;
 typedef enum sd_varlink_reply_flags_t sd_varlink_reply_flags_t;
 typedef enum sd_varlink_server_flags_t sd_varlink_server_flags_t;
+typedef enum sd_varlink_server_claim_flags_t sd_varlink_server_claim_flags_t;
 typedef enum sd_varlink_invocation_flags_t sd_varlink_invocation_flags_t;
 
 typedef struct sd_varlink sd_varlink;
@@ -118,6 +120,8 @@ typedef struct sd_varlink_interface sd_varlink_interface;
 typedef int (*sd_varlink_method_t)(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata);
 
 typedef struct sd_journal sd_journal;
+enum ENUM_TYPE_S64(sd_journal_data_flags_t);
+typedef enum sd_journal_data_flags_t sd_journal_data_flags_t;
 
 typedef struct sd_resolve sd_resolve;
 typedef struct sd_resolve_query sd_resolve_query;

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "sd-event.h"
+#include "sd-journal.h"
 
 #include "alloc-util.h"
 #include "chattr-util.h"
@@ -80,7 +81,7 @@
 #define HEADER_SIZE_MIN ALIGN64(offsetof(Header, n_data))
 
 /* How many entries to keep in the entry array chain cache at max */
-#define CHAIN_CACHE_MAX 20
+#define CHAIN_CACHE_MAX 64
 
 /* How much to increase the journal file size at once each time we allocate something new. */
 #define FILE_SIZE_INCREASE (8 * U64_MB)                  /* 8MB */
@@ -391,11 +392,13 @@ static Compression compression_requested(void) {
 static int journal_file_init_header(
                 JournalFile *f,
                 JournalFileFlags file_flags,
-                JournalFile *template) {
+                JournalFile *template,
+                const sd_id128_t *seqnum_id) {
 
         int r;
 
         assert(f);
+        POINTER_MAY_BE_NULL(seqnum_id);
 
         /* Try to load the FSPRG state, and if we can't, then just don't do sealing */
         bool seal = FLAGS_SET(file_flags, JOURNAL_SEAL) && journal_file_auth_load(f) >= 0;
@@ -423,13 +426,19 @@ static int journal_file_init_header(
                 return r; /* If we have no valid machine ID (test environment?), let's simply leave the
                            * machine ID field all zeroes. */
 
-        if (template) {
-                h.seqnum_id = template->header->seqnum_id;
+        if (template)
                 h.tail_entry_seqnum = template->header->tail_entry_seqnum;
-        } else
+
+        /* The sequence number ID of the caller takes precedence over the one of the template. The first
+         * entry appended to an empty file also replaces the ID in the header with the one of the caller. */
+        if (seqnum_id && !sd_id128_is_null(*seqnum_id))
+                h.seqnum_id = *seqnum_id;
+        else if (template)
+                h.seqnum_id = template->header->seqnum_id;
+        else
                 h.seqnum_id = h.file_id;
 
-        return pwrite_full(f->fd, &h, sizeof(h), 0);
+        return pwrite_full(f->fd, &h, sizeof(h), /* offset= */ 0);
 }
 
 static int journal_file_refresh_header(JournalFile *f) {
@@ -553,64 +562,102 @@ static int journal_file_verify_machine_id(JournalFile *f) {
         return 0;
 }
 
-static int journal_file_verify_header(JournalFile *f) {
-        uint64_t arena_size, header_size;
+int journal_file_verify_header(JournalFile *f) {
+        int r;
 
         assert(f);
         assert(f->header);
+
+        /* EBADMSG: corrupted
+         * ENODATA: truncated
+         * EPROTONOSUPPORT: uses an unsupported feature */
 
         if (memcmp(f->header->signature, HEADER_SIGNATURE, 8) != 0)
                 return -EBADMSG;
 
         /* In both read and write mode we refuse to open files with incompatible
          * flags we don't know. */
-        if (warn_wrong_flags(f, false))
+        if (warn_wrong_flags(f, /* compatible= */ false))
                 return -EPROTONOSUPPORT;
 
         /* When open for writing we refuse to open files with compatible flags, too. */
-        if (journal_file_writable(f) && warn_wrong_flags(f, true))
+        if (journal_file_writable(f) && warn_wrong_flags(f, /* compatible= */ true))
                 return -EPROTONOSUPPORT;
 
-        if (f->header->state >= _STATE_MAX)
+        uint8_t state = READ_NOW(f->header->state);
+        if (state >= _STATE_MAX)
                 return -EBADMSG;
 
-        header_size = le64toh(READ_NOW(f->header->header_size));
+        uint64_t header_size = le64toh(READ_NOW(f->header->header_size));
 
         /* The first addition was n_data, so check that we are at least this large */
         if (header_size < HEADER_SIZE_MIN)
                 return -EBADMSG;
 
-        /* When open for writing we refuse to open files with a mismatch of the header size, i.e. writing to
-         * files implementing older or new header structures. */
-        if (journal_file_writable(f) && header_size != sizeof(Header))
-                return -EPROTONOSUPPORT;
+        if (journal_file_writable(f)) {
+                r = journal_file_verify_machine_id(f);
+                if (r < 0)
+                        return r;
 
-        /* Don't write to journal files without the new boot ID update behavior guarantee. */
-        if (journal_file_writable(f) && !JOURNAL_HEADER_TAIL_ENTRY_BOOT_ID(f->header))
-                return -EPROTONOSUPPORT;
+                switch (state) {
+                case STATE_OFFLINE:
+                        break; /* expected */
+                case STATE_ONLINE:
+                        return log_debug_errno(SYNTHETIC_ERRNO(EBUSY),
+                                               "Journal file %s is already online. Assuming unclean closing.",
+                                               f->path);
+                case STATE_ARCHIVED:
+                        return -ESHUTDOWN; /* Already archived */
+                default:
+                        assert_not_reached();
+                }
+
+                if (f->header->field_hash_table_size == 0 || f->header->data_hash_table_size == 0)
+                        return -EBADMSG;
+
+                /* When open for writing we refuse to open files with a mismatch of the header size, i.e. writing to
+                 * files implementing older or new header structures. */
+                if (header_size != sizeof(Header))
+                        return -EPROTONOSUPPORT;
+
+                /* Don't write to journal files without the new boot ID update behavior guarantee. */
+                if (!JOURNAL_HEADER_TAIL_ENTRY_BOOT_ID(f->header))
+                        return -EPROTONOSUPPORT;
+        }
 
         if (JOURNAL_HEADER_SEALED(f->header) && !JOURNAL_HEADER_CONTAINS(f->header, n_entry_arrays))
                 return -EBADMSG;
 
-        arena_size = le64toh(READ_NOW(f->header->arena_size));
-
-        if (UINT64_MAX - header_size < arena_size)
-                return -ENODATA;
+        /* On write, we should not append any new entries on broken file, so verify the header strictly.
+         * Also, do so when we are verifying the journal file by journal_file_verify(), but only when the
+         * file is already archived. Non-archived files may be updated while we are verifying, hence some
+         * header values may be inconsistent. */
+        bool strict = journal_file_writable(f) || (f->verifying && state == STATE_ARCHIVED);
 
         uint64_t file_size = (uint64_t) f->last_stat.st_size;
 
+        /* Read these header values in the reverse order on write:
+         * 1. arena_size is updated first when allocating space for a new object,
+         * 2. tail_object_offset is updated after the object is written,
+         * 3. entry_array_offset is set when the object is an entry array object. */
+        uint64_t entry_array_offset = le64toh(READ_NOW(f->header->entry_array_offset));
+        uint64_t tail_object_offset = le64toh(READ_NOW(f->header->tail_object_offset));
+        uint64_t arena_size = le64toh(READ_NOW(f->header->arena_size));
+
+        if (UINT64_MAX - header_size < arena_size)
+                return -EBADMSG;
+
         /* Probably an unclean shutdown where the header was written, but the arena data was not. On write we
          * should ask the caller to rotate, but on read, we can still work it out with bounds checks. */
-        bool truncated = false;
         if (header_size + arena_size > file_size) {
-                if (journal_file_writable(f))
+                if (strict)
                         return -ENODATA;
 
                 /* This shouldn't happen given file_size is page aligned via fallocate(), but just in case
                  * things are _really_ messed up... */
                 uint64_t available = ALIGN_DOWN_U64(file_size, sizeof(uint64_t));
                 if (header_size > available || available - header_size < offsetof(ObjectHeader, payload))
-                        return -ENODATA;
+                        return -EBADMSG;
 
                 log_debug("Journal file %s claims a %" PRIu64 " byte arena but is only %" PRIu64
                           " bytes on disk, clamping for recovery.",
@@ -618,37 +665,34 @@ static int journal_file_verify_header(JournalFile *f) {
                           arena_size,
                           file_size);
                 arena_size = available - header_size;
-                truncated = true;
+                tail_object_offset = MIN(tail_object_offset, available - offsetof(ObjectHeader, payload));
         }
 
-        uint64_t tail_object_offset = le64toh(f->header->tail_object_offset);
-        if (truncated)
-                /* The tail may be in the lost region, so cap it at the last possible object header start. */
-                tail_object_offset = MIN(
-                                tail_object_offset,
-                                header_size + arena_size - offsetof(ObjectHeader, payload));
-        if (!offset_is_valid(tail_object_offset, header_size, UINT64_MAX))
-                return -ENODATA;
-        if (header_size + arena_size < tail_object_offset)
-                return -ENODATA;
-        if (header_size + arena_size - tail_object_offset < offsetof(ObjectHeader, payload))
-                return -ENODATA;
+        if (!offset_is_valid(tail_object_offset, header_size, header_size + arena_size - offsetof(ObjectHeader, payload)))
+                return -EBADMSG;
 
         if (!hash_table_is_valid(le64toh(f->header->data_hash_table_offset),
                                  le64toh(f->header->data_hash_table_size),
                                  header_size, arena_size, tail_object_offset))
-                return -ENODATA;
+                return -EBADMSG;
 
         if (!hash_table_is_valid(le64toh(f->header->field_hash_table_offset),
                                  le64toh(f->header->field_hash_table_size),
                                  header_size, arena_size, tail_object_offset))
-                return -ENODATA;
+                return -EBADMSG;
 
-        uint64_t entry_array_offset = le64toh(f->header->entry_array_offset);
         if (!offset_is_valid(entry_array_offset, header_size, tail_object_offset))
-                return -ENODATA;
+                return -EBADMSG;
 
-        if (!truncated && JOURNAL_HEADER_CONTAINS(f->header, tail_entry_array_offset)) {
+        /* When the file is opened for reading, we skip the verifications below.
+         * a) Even if it is corrupted, still there may be some data readable with some methods. Let's try to
+         *    extract what we can instead of rejecting the entire file.
+         * b) The file may be concurrently written by e.g., journald, and any tail offsets and/or counters
+         *    may be temporarily inconsistent. */
+        if (!strict)
+                return 0;
+
+        if (JOURNAL_HEADER_CONTAINS(f->header, tail_entry_array_offset)) {
                 uint32_t offset = le32toh(f->header->tail_entry_array_offset);
                 uint32_t n = le32toh(f->header->tail_entry_array_n_entries);
 
@@ -665,7 +709,7 @@ static int journal_file_verify_header(JournalFile *f) {
                         return -ENODATA;
         }
 
-        if (!truncated && JOURNAL_HEADER_CONTAINS(f->header, tail_entry_offset)) {
+        if (JOURNAL_HEADER_CONTAINS(f->header, tail_entry_offset)) {
                 uint64_t offset = le64toh(f->header->tail_entry_offset);
 
                 if (!offset_is_valid(offset, header_size, tail_object_offset))
@@ -697,7 +741,7 @@ static int journal_file_verify_header(JournalFile *f) {
 
         /* Verify number of objects */
         uint64_t n_objects = le64toh(f->header->n_objects);
-        if (!truncated && n_objects > arena_size / offsetof(ObjectHeader, payload))
+        if (n_objects > arena_size / offsetof(ObjectHeader, payload))
                 return -ENODATA;
 
         uint64_t n_entries = le64toh(f->header->n_entries);
@@ -723,31 +767,6 @@ static int journal_file_verify_header(JournalFile *f) {
         if (JOURNAL_HEADER_CONTAINS(f->header, tail_entry_array_n_entries) &&
             le32toh(f->header->tail_entry_array_n_entries) > n_entries)
                 return -ENODATA;
-
-        if (journal_file_writable(f)) {
-                uint8_t state;
-                int r;
-
-                r = journal_file_verify_machine_id(f);
-                if (r < 0)
-                        return r;
-
-                state = f->header->state;
-
-                if (state == STATE_ARCHIVED)
-                        return -ESHUTDOWN; /* Already archived */
-                if (state == STATE_ONLINE)
-                        return log_debug_errno(SYNTHETIC_ERRNO(EBUSY),
-                                               "Journal file %s is already online. Assuming unclean closing.",
-                                               f->path);
-                if (state != STATE_OFFLINE)
-                        return log_debug_errno(SYNTHETIC_ERRNO(EBUSY),
-                                               "Journal file %s has unknown state %i.",
-                                               f->path, state);
-
-                if (f->header->field_hash_table_size == 0 || f->header->data_hash_table_size == 0)
-                        return -EBADMSG;
-        }
 
         return 0;
 }
@@ -1198,7 +1217,7 @@ int journal_file_move_to_object(JournalFile *f, ObjectType type, uint64_t offset
                                        journal_object_type_to_string(type),
                                        offset);
 
-        r = journal_file_move_to_full(f, type, false, offset, offsetof(ObjectHeader, payload), (void**) &o, &available);
+        r = journal_file_move_to_full(f, type, /* keep_always= */ false, offset, offsetof(ObjectHeader, payload), (void**) &o, &available);
         if (r < 0)
                 return r;
 
@@ -1209,7 +1228,7 @@ int journal_file_move_to_object(JournalFile *f, ObjectType type, uint64_t offset
         /* Usually the window of the header contains the whole object, which then needs no second lookup */
         size = le64toh(READ_NOW(o->object.size));
         if (size > available) {
-                r = journal_file_move_to(f, type, false, offset, size, (void**) &o);
+                r = journal_file_move_to(f, type, /* keep_always= */ false, offset, size, (void**) &o);
                 if (r < 0)
                         return r;
 
@@ -1361,7 +1380,7 @@ int journal_file_append_object(
         if (r < 0)
                 return r;
 
-        r = journal_file_move_to(f, type, false, p, size, (void**) &o);
+        r = journal_file_move_to(f, type, /* keep_always= */ false, p, size, (void**) &o);
         if (r < 0)
                 return r;
 
@@ -1463,7 +1482,7 @@ int journal_file_map_data_hash_table(JournalFile *f) {
 
         r = journal_file_move_to(f,
                                  OBJECT_DATA_HASH_TABLE,
-                                 true,
+                                 /* keep_always= */ true,
                                  p, s,
                                  &t);
         if (r < 0)
@@ -1489,7 +1508,7 @@ int journal_file_map_field_hash_table(JournalFile *f) {
 
         r = journal_file_move_to(f,
                                  OBJECT_FIELD_HASH_TABLE,
-                                 true,
+                                 /* keep_always= */ true,
                                  p, s,
                                  &t);
         if (r < 0)
@@ -1786,7 +1805,7 @@ static int journal_file_find_data_object_with_hash(
                 if (le64toh(o->data.hash) != hash)
                         goto next;
 
-                r = journal_file_data_payload(f, o, p, NULL, 0, 0, &d, &rsize);
+                r = journal_file_data_payload(f, o, p, /* field= */ NULL, /* field_length= */ 0, &d, &rsize);
                 if (r < 0)
                         return r;
                 assert(r > 0); /* journal_file_data_payload() always returns > 0 if no field is provided. */
@@ -1870,6 +1889,19 @@ bool journal_field_valid(const char *p, size_t l, bool allow_protected) {
         return true;
 }
 
+bool journal_field_and_data_valid(const void *p, size_t sz, bool allow_protected) {
+        assert(p);
+
+        if (sz == SIZE_MAX)
+                sz = strlen(p);
+
+        const char *eq = memchr(p, '=', sz);
+        if (!eq)
+                return false;
+
+        return journal_field_valid(p, eq - (const char*) p, allow_protected);
+}
+
 static int journal_file_append_field(
                 JournalFile *f,
                 const void *field,
@@ -1886,7 +1918,7 @@ static int journal_file_append_field(
         assert(field);
         assert(size > 0);
 
-        if (!journal_field_valid(field, size, true))
+        if (!journal_field_valid(field, size, /* allow_protected= */ true))
                 return -EBADMSG;
 
         hash = journal_file_hash_data(f, field, size);
@@ -2030,7 +2062,7 @@ static int journal_file_append_data(
                 return r;
 
         /* Create field object ... */
-        r = journal_file_append_field(f, data, (uint8_t*) eq - (uint8_t*) data, &fo, NULL);
+        r = journal_file_append_field(f, data, (uint8_t*) eq - (uint8_t*) data, &fo, /* ret_offset= */ NULL);
         if (r < 0)
                 return r;
 
@@ -2054,11 +2086,16 @@ static int maybe_decompress_payload(
                 Compression compression,
                 const char *field,
                 size_t field_length,
-                size_t data_threshold,
+                sd_journal_data_flags_t flags,
+                int fd,
                 const void **ret_data,
                 size_t *ret_size) {
 
+        int r;
+
         assert(f);
+        assert(!field == (field_length == 0)); /* These must be specified together. */
+        assert(fd < 0 || !ret_data); /* fd and ret_data cannot be specified together. */
 
         /* We can't read objects larger than 4G on a 32-bit machine */
 #if __SIZEOF_SIZE_T__ == 4
@@ -2066,14 +2103,16 @@ static int maybe_decompress_payload(
                 return -E2BIG;
 #endif
 
+        size_t skip = FLAGS_SET(flags, SD_JOURNAL_DATA_SKIP_FIELD) && field_length > 0 ? field_length + 1 : 0;
+
         if (compression != COMPRESSION_NONE) {
 #if HAVE_COMPRESSION
                 size_t rsize;
-                int r;
 
                 if (field) {
-                        r = decompress_startswith_journal(compression, payload, size, &f->compress_buffer, field,
-                                                  field_length, '=');
+                        r = decompress_startswith_journal(
+                                        compression, payload, size, &f->compress_buffer,
+                                        field, field_length, '=');
                         if (r < 0)
                                 return log_debug_errno(r,
                                                        "Cannot decompress %s object of length %" PRIu64 ": %m",
@@ -2088,18 +2127,31 @@ static int maybe_decompress_payload(
                         }
 
                         /* Caller only wants to check field existence, skip full decompression */
-                        if (!ret_data && !ret_size)
+                        if (fd < 0 && !ret_data && !ret_size)
                                 return 1;
                 }
 
-                r = decompress_blob_journal(compression, payload, size, &f->compress_buffer, &rsize, DATA_SIZE_MAX);
-                if (r < 0)
-                        return r;
+                if (fd >= 0) {
+                        r = decompress_blob_to_fd_journal(
+                                        compression, payload, size, fd,
+                                        DATA_SIZE_MAX, skip, ret_size);
+                        if (ERRNO_IS_NEG_JOURNAL_CORRUPTION(r))
+                                /* The caller journal_get_data() ignores these errors. Let's use a different
+                                 * error code in that case. Otherwise, junk data may be prepended to the
+                                 * beginning even on success. */
+                                return -EIO;
+                        if (r < 0)
+                                return r;
+                } else {
+                        r = decompress_blob_journal(compression, payload, size, &f->compress_buffer, &rsize, DATA_SIZE_MAX);
+                        if (r < 0)
+                                return r;
 
-                if (ret_data)
-                        *ret_data = f->compress_buffer;
-                if (ret_size)
-                        *ret_size = rsize;
+                        if (ret_data)
+                                *ret_data = (uint8_t*) f->compress_buffer + skip;
+                        if (ret_size)
+                                *ret_size = rsize - skip;
+                }
 #else
                 return -EPROTONOSUPPORT;
 #endif
@@ -2112,6 +2164,15 @@ static int maybe_decompress_payload(
                         return 0;
                 }
 
+                payload += skip;
+                size -= skip;
+
+                if (fd >= 0) {
+                        r = loop_write(fd, payload, size);
+                        if (r < 0)
+                                return r;
+                }
+
                 if (ret_data)
                         *ret_data = payload;
                 if (ret_size)
@@ -2121,13 +2182,14 @@ static int maybe_decompress_payload(
         return 1;
 }
 
-int journal_file_data_payload(
+int journal_file_data_payload_full(
                 JournalFile *f,
                 Object *o,
                 uint64_t offset,
                 const char *field,
                 size_t field_length,
-                size_t data_threshold,
+                sd_journal_data_flags_t flags,
+                int fd,
                 const void **ret_data,
                 size_t *ret_size) {
 
@@ -2137,6 +2199,7 @@ int journal_file_data_payload(
 
         assert(f);
         assert(!field == (field_length == 0)); /* These must be specified together. */
+        assert(fd < 0 || !ret_data); /* fd and ret_data cannot be specified together. */
 
         if (!o) {
                 r = journal_file_move_to_object(f, OBJECT_DATA, offset, &o);
@@ -2154,8 +2217,9 @@ int journal_file_data_payload(
         if (c < 0)
                 return -EPROTONOSUPPORT;
 
-        return maybe_decompress_payload(f, journal_file_data_payload_field(f, o), size, c, field,
-                                        field_length, data_threshold, ret_data, ret_size);
+        return maybe_decompress_payload(
+                        f, journal_file_data_payload_field(f, o), size, c, field, field_length,
+                        flags, fd, ret_data, ret_size);
 }
 
 int journal_file_data_payload_pinned(
@@ -2163,7 +2227,6 @@ int journal_file_data_payload_pinned(
                 uint64_t offset,
                 const char *field,
                 size_t field_length,
-                size_t data_threshold,
                 const void **ret_data,
                 size_t *ret_size) {
 
@@ -2181,7 +2244,9 @@ int journal_file_data_payload_pinned(
         if (r < 0)
                 return r;
 
-        return journal_file_data_payload(f, o, offset, field, field_length, data_threshold, ret_data, ret_size);
+        return journal_file_data_payload(
+                        f, o, offset, field, field_length,
+                        ret_data, ret_size);
 }
 
 uint64_t journal_file_entry_n_items(JournalFile *f, Object *o) {
@@ -2212,14 +2277,15 @@ int journal_file_entry_n_fields(JournalFile *f, Object *o, uint64_t offset, uint
         return 0;
 }
 
-int journal_file_entry_field_payload(
+int journal_file_entry_field_payload_full(
                 JournalFile *f,
                 Object *o,
                 uint64_t offset,
                 uint64_t i,
                 const char *field,
                 size_t field_length,
-                size_t data_threshold,
+                sd_journal_data_flags_t flags,
+                int fd,
                 const void **ret_data,
                 size_t *ret_size) {
 
@@ -2235,12 +2301,12 @@ int journal_file_entry_field_payload(
         if (i >= n)
                 return -EADDRNOTAVAIL;
 
-        return journal_file_data_payload(
+        return journal_file_data_payload_full(
                         f,
                         /* o= */ NULL,
                         journal_file_entry_item_object_offset(f, o, i),
                         field, field_length,
-                        data_threshold,
+                        flags, fd,
                         ret_data, ret_size);
 }
 
@@ -2656,7 +2722,7 @@ static void schedule_post_change(JournalFile *f) {
         if (IN_SET(sd_event_get_state(e), SD_EVENT_EXITING, SD_EVENT_FINISHED))
                 goto fail;
 
-        r = sd_event_source_get_enabled(f->post_change_timer, NULL);
+        r = sd_event_source_get_enabled(f->post_change_timer, /* ret= */ NULL);
         if (r < 0) {
                 log_debug_errno(r, "Failed to get ftruncate timer state: %m");
                 goto fail;
@@ -2698,7 +2764,7 @@ int journal_file_enable_post_change_timer(JournalFile *f, sd_event *e, usec_t t)
         if (IN_SET(sd_event_get_state(e), SD_EVENT_EXITING, SD_EVENT_FINISHED))
                 return 0;
 
-        r = sd_event_add_time(e, &timer, CLOCK_MONOTONIC, 0, 0, post_change_thunk, f);
+        r = sd_event_add_time(e, &timer, CLOCK_MONOTONIC, /* usec= */ 0, /* accuracy= */ 0, post_change_thunk, f);
         if (r < 0)
                 return r;
 
@@ -3503,7 +3569,7 @@ static int generic_array_bisect_for_data(
                  * object. */
         }
 
-        r = generic_array_bisect(f, first, n, needle, test_object, direction, ret_object, ret_offset, NULL);
+        r = generic_array_bisect(f, first, n, needle, test_object, direction, ret_object, ret_offset, /* ret_idx= */ NULL);
         if (r != 0)
                 return r; /* When > 0, the found object is the first (or last, when DIRECTION_UP) object.
                            * Hence, return the found object now. */
@@ -3558,7 +3624,7 @@ int journal_file_move_to_entry_by_offset(
                         p,
                         test_object_offset,
                         direction,
-                        ret_object, ret_offset, NULL);
+                        ret_object, ret_offset, /* ret_idx= */ NULL);
 }
 
 static int test_object_seqnum(JournalFile *f, uint64_t p, uint64_t needle) {
@@ -3598,7 +3664,7 @@ int journal_file_move_to_entry_by_seqnum(
                         seqnum,
                         test_object_seqnum,
                         direction,
-                        ret_object, ret_offset, NULL);
+                        ret_object, ret_offset, /* ret_idx= */ NULL);
 }
 
 static int test_object_realtime(JournalFile *f, uint64_t p, uint64_t needle) {
@@ -3638,7 +3704,7 @@ int journal_file_move_to_entry_by_realtime(
                         realtime,
                         test_object_realtime,
                         direction,
-                        ret_object, ret_offset, NULL);
+                        ret_object, ret_offset, /* ret_idx= */ NULL);
 }
 
 static int test_object_monotonic(JournalFile *f, uint64_t p, uint64_t needle) {
@@ -3688,7 +3754,7 @@ int journal_file_move_to_entry_by_monotonic(
 
         assert(f);
 
-        r = find_data_object_by_boot_id(f, boot_id, &o, NULL);
+        r = find_data_object_by_boot_id(f, boot_id, &o, /* ret_offset= */ NULL);
         if (r <= 0)
                 return r;
 
@@ -3777,8 +3843,8 @@ int journal_file_next_entry(
                                  p,
                                  test_object_offset,
                                  direction,
-                                 NULL, &q, &i); /* Here, do not read entry object, as the result object
-                                                 * may not be the one we want, and it may be broken. */
+                                 /* ret_object= */ NULL, &q, &i); /* Here, do not read entry object, as the result object
+                                                                   * may not be the one we want, and it may be broken. */
         if (r <= 0)
                 return r;
 
@@ -3927,7 +3993,7 @@ static int journal_file_move_to_entry_by_monotonic_for_data(
                 return r;
 
         /* Then, read a data object for _BOOT_ID= and seek by time. */
-        r = find_data_object_by_boot_id(f, boot_id, &o, NULL);
+        r = find_data_object_by_boot_id(f, boot_id, &o, /* ret_offset= */ NULL);
         if (r <= 0)
                 return r;
 
@@ -3936,7 +4002,7 @@ static int journal_file_move_to_entry_by_monotonic_for_data(
                                           monotonic,
                                           test_object_monotonic,
                                           direction,
-                                          NULL, &z);
+                                          /* ret_object= */ NULL, &z);
         if (r <= 0)
                 return r;
 
@@ -4037,7 +4103,7 @@ int journal_file_seek_for_match(
         assert(f);
         assert(data || size == 0);
 
-        r = journal_file_find_data_object(f, data, size, &d, NULL);
+        r = journal_file_find_data_object(f, data, size, &d, /* ret_offset= */ NULL);
         if (r <= 0)
                 return r;
 
@@ -4173,7 +4239,7 @@ void journal_file_print_header(JournalFile *f) {
                le64toh(f->header->arena_size),
                le64toh(f->header->data_hash_table_size) / sizeof(HashItem),
                le64toh(f->header->field_hash_table_size) / sizeof(HashItem),
-               yes_no(journal_file_rotate_suggested(f, 0, LOG_DEBUG)),
+               yes_no(journal_file_rotate_suggested(f, /* max_file_usec= */ 0, LOG_DEBUG)),
                le64toh(f->header->head_entry_seqnum), le64toh(f->header->head_entry_seqnum),
                le64toh(f->header->tail_entry_seqnum), le64toh(f->header->tail_entry_seqnum),
                FORMAT_TIMESTAMP_SAFE(le64toh(f->header->head_entry_realtime)), le64toh(f->header->head_entry_realtime),
@@ -4337,7 +4403,7 @@ static void journal_default_metrics(JournalMetrics *m, int fd, bool compact) {
                   m->n_max_files);
 }
 
-int journal_file_open(
+int journal_file_open_full(
                 int fd,
                 const char *fname,
                 int open_flags,
@@ -4347,6 +4413,7 @@ int journal_file_open(
                 JournalMetrics *metrics,
                 MMapCache *mmap_cache,
                 JournalFile *template,
+                const sd_id128_t *seqnum_id,
                 JournalFile **ret) {
 
         bool newly_created = false;
@@ -4390,7 +4457,7 @@ int journal_file_open(
                  * or so, we likely fail quickly than block for long. For regular files O_NONBLOCK has no effect, hence
                  * it doesn't hurt in that case. */
 
-                f->fd = openat_report_new(AT_FDCWD, fname, f->open_flags|O_CLOEXEC|O_NONBLOCK, f->mode, &newly_created);
+                f->fd = openat_report_new(AT_FDCWD, fname, f->open_flags|O_NONBLOCK, f->mode, &newly_created);
                 if (f->fd < 0) {
                         r = f->fd;
                         goto fail;
@@ -4399,7 +4466,7 @@ int journal_file_open(
                 /* fds we opened here by us should also be closed by us. */
                 f->close_fd = true;
 
-                r = fd_nonblock(f->fd, false);
+                r = fd_nonblock(f->fd, /* nonblock= */ false);
                 if (r < 0)
                         goto fail;
 
@@ -4440,9 +4507,9 @@ int journal_file_open(
                  * file systems maintain for each file, but the API to query this is very new, hence let's emulate this
                  * via extended attributes. If extended attributes are not supported we'll just skip this, and rely
                  * solely on mtime/atime/ctime of the file. */
-                (void) fd_setcrtime(f->fd, 0);
+                (void) fd_setcrtime(f->fd, /* usec= */ 0);
 
-                r = journal_file_init_header(f, file_flags, template);
+                r = journal_file_init_header(f, file_flags, template, seqnum_id);
                 if (r < 0)
                         goto fail;
 
@@ -4456,7 +4523,7 @@ int journal_file_open(
                 goto fail;
         }
 
-        r = mmap_cache_fd_get(f->cache_fd, MMAP_CACHE_CATEGORY_HEADER, true, 0, PAGE_ALIGN(sizeof(Header)), &f->last_stat, &h, /* ret_size= */ NULL);
+        r = mmap_cache_fd_get(f->cache_fd, MMAP_CACHE_CATEGORY_HEADER, /* keep_always= */ true, /* offset= */ 0, PAGE_ALIGN(sizeof(Header)), &f->last_stat, &h, /* ret_size= */ NULL);
         if (r == -EINVAL) {
                 /* Some file systems (jffs2 or p9fs) don't support mmap() properly (or only read-only
                  * mmap()), and return EINVAL in that case. Let's propagate that as a more recognizable error
@@ -4720,7 +4787,6 @@ int journal_file_copy_entry(
                 r = journal_file_entry_field_payload(
                                 from, o, p, i,
                                 /* field= */ NULL, /* field_length= */ 0,
-                                /* data_threshold= */ 0,
                                 &data, &l);
                 if (ERRNO_IS_NEG_JOURNAL_CORRUPTION(r)) {
                         log_debug_errno(r, "Entry item %"PRIu64" data object is bad, skipping over it: %m", i);
@@ -4816,7 +4882,7 @@ int journal_file_get_cutoff_realtime_usec(JournalFile *f, usec_t *ret_from, usec
                 int r;
 
                 /* The header may be stale on unclean shutdown, so don't trust it. */
-                r = journal_file_next_entry(f, 0, DIRECTION_UP, &o, NULL);
+                r = journal_file_next_entry(f, 0, DIRECTION_UP, &o, /* ret_offset= */ NULL);
                 if (r < 0)
                         return r;
                 if (r == 0)
@@ -4858,7 +4924,7 @@ int journal_file_get_cutoff_monotonic_usec(JournalFile *f, sd_id128_t boot_id, u
                 if (r < 0)
                         return r;
 
-                r = journal_file_move_to_entry_for_data(f, o, DIRECTION_UP, &o, NULL);
+                r = journal_file_move_to_entry_for_data(f, o, DIRECTION_UP, &o, /* ret_offset= */ NULL);
                 if (r <= 0)
                         return r;
 

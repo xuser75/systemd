@@ -8,6 +8,8 @@
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/prctl.h> /* IWYU pragma: keep */
 #include <sys/ptrace.h>
 #include <sys/shm.h>
@@ -19,6 +21,7 @@
 
 #include "af-list.h"
 #include "alloc-util.h"
+#include "bitfield.h"
 #include "env-util.h"
 #include "errno-list.h"
 #include "log.h"
@@ -285,7 +288,7 @@ int seccomp_init_for_arch(scmp_filter_ctx *ret, uint32_t arch, uint32_t default_
         if (r < 0)
                 return r;
 
-        r = sym_seccomp_attr_set(seccomp, SCMP_FLTATR_CTL_NNP, 0);
+        r = sym_seccomp_attr_set(seccomp, SCMP_FLTATR_CTL_NNP, /* value= */ 0);
         if (r < 0)
                 return r;
 
@@ -1074,7 +1077,7 @@ int seccomp_add_syscall_filter_item(
                         return 0;
                 }
 
-                r = sym_seccomp_rule_add_exact(seccomp, action, id, 0);
+                r = sym_seccomp_rule_add_exact(seccomp, action, id, /* arg_cnt= */ 0);
                 if (r < 0) {
                         /* If the system call is not known on this architecture, then that's fine, let's ignore it */
                         bool ignore = r == -EDOM;
@@ -1159,7 +1162,7 @@ int seccomp_load_syscall_filter_set(uint32_t default_action, const SyscallFilter
                 if (r < 0)
                         return r;
 
-                r = add_syscall_filter_set(seccomp, set, action, NULL, log_missing, &added);
+                r = add_syscall_filter_set(seccomp, set, action, /* exclude= */ NULL, log_missing, &added);
                 if (r < 0)
                         return log_debug_errno(r, "Failed to add filter set: %m");
 
@@ -1175,7 +1178,7 @@ int seccomp_load_syscall_filter_set(uint32_t default_action, const SyscallFilter
                                 if (strv_contains(added, name))
                                         continue;
 
-                                r = sym_seccomp_rule_add_exact(seccomp, default_action, id, 0);
+                                r = sym_seccomp_rule_add_exact(seccomp, default_action, id, /* arg_cnt= */ 0);
                                 if (r < 0 && r != -EDOM)  /* EDOM means that the syscall is not available for arch */
                                         return log_debug_errno(r, "Failed to add rule for system call %s() / %d: %m",
                                                                name, id);
@@ -1237,7 +1240,7 @@ int seccomp_load_syscall_filter_set_raw(uint32_t default_action, Hashmap* filter
                         else if (error >= 0)
                                 a = SCMP_ACT_ERRNO(error);
 
-                        r = sym_seccomp_rule_add_exact(seccomp, a, id, 0);
+                        r = sym_seccomp_rule_add_exact(seccomp, a, id, /* arg_cnt= */ 0);
                         if (r < 0) {
                                 /* If the system call is not known on this architecture, then that's
                                  * fine, let's ignore it */
@@ -1266,7 +1269,7 @@ int seccomp_load_syscall_filter_set_raw(uint32_t default_action, Hashmap* filter
                                 if (hashmap_contains(filter, INT_TO_PTR(id + 1)))
                                         continue;
 
-                                r = sym_seccomp_rule_add_exact(seccomp, default_action, id, 0);
+                                r = sym_seccomp_rule_add_exact(seccomp, default_action, id, /* arg_cnt= */ 0);
                                 if (r < 0 && r != -EDOM)  /* EDOM means that the syscall is not available for arch */
                                         return log_debug_errno(r, "Failed to add rule for system call %s() / %d: %m",
                                                                name, id);
@@ -1375,6 +1378,74 @@ int seccomp_parse_syscall_filter(
         return 0;
 }
 
+static int seccomp_add_mount_namespace_rules(scmp_filter_ctx seccomp, uint32_t arch) {
+        unsigned flag;
+        int id, r;
+
+        assert(seccomp);
+
+        /* Besides via unshare(), clone() and setns() with CLONE_NEWNS, mount namespaces are created by:
+         *
+         * - unshare() with UNSHARE_EMPTY_MNTNS, which implies CLONE_NEWNS without it being set,
+         * - open_tree() and open_tree_attr() with OPEN_TREE_CLONE (an anonymous mount namespace) or
+         *   OPEN_TREE_NAMESPACE (a regular one),
+         * - every fsmount() call (an anonymous mount namespace, or with FSMOUNT_NAMESPACE a regular one).
+         *
+         * The kernel treats all of these as creating a mount namespace (e.g. Landlock's namespace
+         * restrictions deny all of them), hence block all of them. Plain open_tree() and fspick() only
+         * refer to existing mounts, and remain permitted. */
+
+        r = sym_seccomp_rule_add_exact(
+                        seccomp,
+                        SCMP_ACT_ERRNO(EPERM),
+                        SCMP_SYS(unshare),
+                        1,
+                        SCMP_A0(SCMP_CMP_MASKED_EQ, UNSHARE_EMPTY_MNTNS, UNSHARE_EMPTY_MNTNS));
+        if (r < 0)
+                return r;
+
+        FOREACH_STRING(name, "open_tree", "open_tree_attr") {
+                id = sym_seccomp_syscall_resolve_name(name);
+
+                /* Older libseccomp versions do not know open_tree_attr() yet. On the native architecture we
+                 * can still filter it by its system call number, like we do for fchmodat2().
+                 * FIXME: remove this once we know libseccomp supports open_tree_attr */
+                if (id == __NR_SCMP_ERROR && streq(name, "open_tree_attr") &&
+                    arch == sym_seccomp_arch_native())
+                        id = __NR_open_tree_attr;
+
+                if (id == __NR_SCMP_ERROR) {
+                        log_debug("System call %s() is not known, not blocking it.", name);
+                        continue;
+                }
+
+                FOREACH_ARGUMENT(flag, OPEN_TREE_CLONE, OPEN_TREE_NAMESPACE) {
+                        r = sym_seccomp_rule_add_exact(
+                                        seccomp,
+                                        SCMP_ACT_ERRNO(EPERM),
+                                        id,
+                                        1,
+                                        SCMP_A2(SCMP_CMP_MASKED_EQ, flag, flag));
+                        if (r == -EDOM) /* Not available on this architecture */
+                                break;
+                        if (r < 0)
+                                return r;
+                }
+        }
+
+        id = sym_seccomp_syscall_resolve_name("fsmount");
+        if (id == __NR_SCMP_ERROR) {
+                log_debug("System call fsmount() is not known, not blocking it.");
+                return 0;
+        }
+
+        r = sym_seccomp_rule_add_exact(seccomp, SCMP_ACT_ERRNO(EPERM), id, /* arg_cnt= */ 0);
+        if (r < 0 && r != -EDOM)
+                return r;
+
+        return 0;
+}
+
 int seccomp_restrict_namespaces(unsigned long retain) {
         uint32_t arch;
         int r;
@@ -1414,7 +1485,7 @@ int seccomp_restrict_namespaces(unsigned long retain) {
                                 seccomp,
                                 SCMP_ACT_ERRNO(ENOSYS),
                                 SCMP_SYS(clone3),
-                                0);
+                                /* arg_cnt= */ 0);
                 if (r < 0)
                         log_debug_errno(r, "Failed to add clone3() rule for architecture %s, ignoring: %m",
                                         seccomp_arch_to_string(arch));
@@ -1426,7 +1497,7 @@ int seccomp_restrict_namespaces(unsigned long retain) {
                                         seccomp,
                                         SCMP_ACT_ERRNO(EPERM),
                                         SCMP_SYS(setns),
-                                        0);
+                                        /* arg_cnt= */ 0);
                 else
                         /* Otherwise, block only the invocations with the appropriate flags in the loop
                          * below, but also the special invocation with a zero flags argument, right here. The
@@ -1504,6 +1575,15 @@ int seccomp_restrict_namespaces(unsigned long retain) {
                 if (r < 0)
                         continue;
 
+                if (!FLAGS_SET(retain, CLONE_NEWNS)) {
+                        r = seccomp_add_mount_namespace_rules(seccomp, arch);
+                        if (r < 0) {
+                                log_debug_errno(r, "Failed to add mount namespace rules for architecture %s, skipping: %m",
+                                                seccomp_arch_to_string(arch));
+                                continue;
+                        }
+                }
+
                 r = sym_seccomp_load(seccomp);
                 if (ERRNO_IS_NEG_SECCOMP_FATAL(r))
                         return r;
@@ -1549,7 +1629,7 @@ int seccomp_protect_sysctl(void) {
                                 seccomp,
                                 SCMP_ACT_ERRNO(EPERM),
                                 SCMP_SYS(_sysctl),
-                                0);
+                                /* arg_cnt= */ 0);
                 if (r < 0) {
                         log_debug_errno(r, "Failed to add _sysctl() rule for architecture %s, skipping: %m",
                                         seccomp_arch_to_string(arch));
@@ -1586,7 +1666,7 @@ int seccomp_protect_syslog(void) {
                                 seccomp,
                                 SCMP_ACT_ERRNO(EPERM),
                                 SCMP_SYS(syslog),
-                                0);
+                                /* arg_cnt= */ 0);
 
                 if (r < 0) {
                         log_debug_errno(r, "Failed to add syslog() rule for architecture %s, skipping: %m", seccomp_arch_to_string(arch));
@@ -1691,7 +1771,7 @@ int seccomp_restrict_address_families(Set *address_families, bool allow_list) {
                                                 seccomp,
                                                 SCMP_ACT_ERRNO(EAFNOSUPPORT),
                                                 SCMP_SYS(socket),
-                                                0);
+                                                /* arg_cnt= */ 0);
                                 if (r < 0) {
                                         log_debug_errno(r, "Failed to add socket() rule for architecture %s, skipping: %m",
                                                         seccomp_arch_to_string(arch));
@@ -1865,7 +1945,7 @@ int seccomp_restrict_realtime_full(int error_code) {
                                 seccomp,
                                 SCMP_ACT_ERRNO(error_code),
                                 SCMP_SYS(sched_setattr),
-                                0);
+                                /* arg_cnt= */ 0);
                 if (r < 0)
                         log_debug_errno(r, "Failed to add sched_setattr() rule for %s, ignoring: %m",
                                         seccomp_arch_to_string(arch));
@@ -1988,7 +2068,7 @@ int seccomp_memory_deny_write_execute(void) {
                         continue;
 
                 if (block_syscall != 0) {
-                        r = add_seccomp_syscall_filter(seccomp, arch, block_syscall, 0, (const struct scmp_arg_cmp){} );
+                        r = add_seccomp_syscall_filter(seccomp, arch, block_syscall, /* arg_cnt= */ 0, (const struct scmp_arg_cmp){} );
                         if (r < 0)
                                 continue;
                 }
@@ -2086,7 +2166,7 @@ int seccomp_restrict_archs(Set *archs) {
         if (!blocked_new)
                 return 0;
 
-        r = sym_seccomp_attr_set(seccomp, SCMP_FLTATR_CTL_NNP, 0);
+        r = sym_seccomp_attr_set(seccomp, SCMP_FLTATR_CTL_NNP, /* value= */ 0);
         if (r < 0)
                 return r;
 
@@ -2112,7 +2192,7 @@ int parse_syscall_archs(char **l, Set **archs) {
                 if (r < 0)
                         return -EINVAL;
 
-                r = set_ensure_put(archs, NULL, UINT32_TO_PTR(a + 1));
+                r = set_ensure_put(archs, /* hash_ops= */ NULL, UINT32_TO_PTR(a + 1));
                 if (r < 0)
                         return -ENOMEM;
         }
@@ -2209,6 +2289,93 @@ int seccomp_restrict_ptrace(void) {
         return 0;
 }
 
+static int add_personality_rule(scmp_filter_ctx seccomp, uint32_t arch, uint32_t mask, uint32_t value) {
+        return add_seccomp_syscall_filter(seccomp, arch, SCMP_SYS(personality), 1,
+                                          SCMP_A0(SCMP_CMP_MASKED_EQ, mask, value));
+}
+
+/* Refuse every personality() argument but those matching value under mask, and the 0xffffffff query. The
+ * kernel only looks at the lower 32 bits and a rule may compare an argument only once, so this takes masked
+ * compares: each bit set in value must be set, and the other bits of mask must either all be clear, or all
+ * be set along with every bit outside of mask. If they are mixed, one of them is set while the next one,
+ * wrapping around, is clear. */
+static int add_personality_rules(scmp_filter_ctx seccomp, uint32_t arch, uint32_t mask, uint32_t value) {
+        uint32_t clear = mask & ~value;
+        int first, r;
+
+        assert((value & ~mask) == 0);
+
+        BIT_FOREACH(bit, value) {
+                r = add_personality_rule(seccomp, arch, INDEX_TO_MASK(uint32_t, bit), /* value= */ 0);
+                if (r < 0)
+                        return r;
+        }
+
+        first = BIT_FIRST_SET(clear);
+        if (first < 0)
+                return 0;
+
+        BIT_FOREACH(bit, clear) {
+                int next = BIT_NEXT_SET(clear, bit);
+
+                if (next < 0)
+                        next = first;
+                if (next == bit)
+                        break;
+
+                r = add_personality_rule(seccomp, arch,
+                                         INDEX_TO_MASK(uint32_t, bit) | INDEX_TO_MASK(uint32_t, next),
+                                         INDEX_TO_MASK(uint32_t, bit));
+                if (r < 0)
+                        return r;
+        }
+
+        BIT_FOREACH(bit, ~mask) {
+                r = add_personality_rule(seccomp, arch,
+                                         INDEX_TO_MASK(uint32_t, first) | INDEX_TO_MASK(uint32_t, bit),
+                                         INDEX_TO_MASK(uint32_t, first));
+                if (r < 0)
+                        return r;
+        }
+
+        return 0;
+}
+
+/* Refuse to set READ_IMPLIES_EXEC, under which brk() maps the heap executable without passing through the
+ * mmap_file or file_mprotect hooks. Like seccomp_restrict_ptrace(), only fail for the native architecture or
+ * if no filter can be installed at all. */
+int seccomp_restrict_read_implies_exec(void) {
+        uint32_t arch;
+        int r;
+
+        r = dlopen_libseccomp(LOG_DEBUG);
+        if (r < 0)
+                return r;
+
+        SECCOMP_FOREACH_LOCAL_ARCH(arch) {
+                _cleanup_(seccomp_releasep) scmp_filter_ctx seccomp = NULL;
+
+                r = seccomp_init_for_arch(&seccomp, arch, SCMP_ACT_ALLOW);
+                if (r < 0)
+                        return r;
+
+                r = add_personality_rules(seccomp, arch, READ_IMPLIES_EXEC, /* value= */ 0);
+                if (r < 0)
+                        return r;
+
+                r = sym_seccomp_load(seccomp);
+                if (r < 0) {
+                        if (ERRNO_IS_NEG_SECCOMP_FATAL(r) || arch == sym_seccomp_arch_native())
+                                return log_debug_errno(r, "Failed to restrict personality() for architecture %s: %m",
+                                                       seccomp_arch_to_string(arch));
+                        log_debug_errno(r, "Failed to restrict personality() for architecture %s, skipping: %m",
+                                        seccomp_arch_to_string(arch));
+                }
+        }
+
+        return 0;
+}
+
 int seccomp_lock_personality(unsigned long personality) {
         uint32_t arch;
         int r;
@@ -2227,17 +2394,9 @@ int seccomp_lock_personality(unsigned long personality) {
                 if (r < 0)
                         return r;
 
-                r = sym_seccomp_rule_add_exact(
-                                seccomp,
-                                SCMP_ACT_ERRNO(EPERM),
-                                SCMP_SYS(personality),
-                                1,
-                                SCMP_A0(SCMP_CMP_NE, personality));
-                if (r < 0) {
-                        log_debug_errno(r, "Failed to add scheduler rule for architecture %s, skipping: %m",
-                                        seccomp_arch_to_string(arch));
+                r = add_personality_rules(seccomp, arch, UINT32_MAX, (uint32_t) personality);
+                if (r < 0)
                         continue;
-                }
 
                 r = sym_seccomp_load(seccomp);
                 if (ERRNO_IS_NEG_SECCOMP_FATAL(r))
@@ -2269,7 +2428,7 @@ int seccomp_protect_hostname(void) {
                                 seccomp,
                                 SCMP_ACT_ERRNO(EPERM),
                                 SCMP_SYS(sethostname),
-                                0);
+                                /* arg_cnt= */ 0);
                 if (r < 0) {
                         log_debug_errno(r, "Failed to add sethostname() rule for architecture %s, skipping: %m",
                                         seccomp_arch_to_string(arch));
@@ -2280,7 +2439,7 @@ int seccomp_protect_hostname(void) {
                                 seccomp,
                                 SCMP_ACT_ERRNO(EPERM),
                                 SCMP_SYS(setdomainname),
-                                0);
+                                /* arg_cnt= */ 0);
                 if (r < 0) {
                         log_debug_errno(r, "Failed to add setdomainname() rule for architecture %s, skipping: %m",
                                         seccomp_arch_to_string(arch));
@@ -2445,7 +2604,7 @@ static int seccomp_restrict_sxid(scmp_filter_ctx seccomp, mode_t m) {
                         seccomp,
                         SCMP_ACT_ERRNO(ENOSYS),
                         SCMP_SYS(openat2),
-                        0);
+                        /* arg_cnt= */ 0);
         if (r < 0)
                 log_debug_errno(r, "Failed to add filter for openat2: %m");
         else
@@ -2616,20 +2775,22 @@ int seccomp_suppress_sync(void) {
                         }
 
                         if (STR_IN_SET(c, "fdatasync", "fsync", "sync_file_range", "sync_file_range2", "syncfs"))
+                                /* The kernel takes the fd as a 32-bit int and ignores the upper half of the
+                                 * register, hence only look at bit 31 here: a non-negative fd matches the
+                                 * rule, and a negative fd is passed on to the syscall (which then fails with
+                                 * EBADF). */
                                 r = sym_seccomp_rule_add_exact(
                                                 seccomp,
                                                 SCMP_ACT_ERRNO(0), /* success → we want this to be a NOP after all */
                                                 id,
                                                 1,
-                                                SCMP_A0(SCMP_CMP_LE, INT_MAX)); /* The rule handles arguments in unsigned. Hence, this
-                                                                                 * means non-negative fd matches the rule, and the negative
-                                                                                 * fd passed to the syscall (then it fails with EBADF). */
+                                                SCMP_A0(SCMP_CMP_MASKED_EQ, UINT32_C(0x80000000), 0));
                         else
                                 r = sym_seccomp_rule_add_exact(
                                                 seccomp,
                                                 SCMP_ACT_ERRNO(0), /* success → we want this to be a NOP after all */
                                                 id,
-                                                0);
+                                                /* arg_cnt= */ 0);
                         if (r < 0)
                                 log_debug_errno(r, "Failed to add filter for system call %s, ignoring: %m", c);
                 }

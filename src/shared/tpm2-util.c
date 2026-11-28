@@ -29,7 +29,10 @@
 #include "hmac.h"
 #include "initrd-util.h"
 #include "io-util.h"
+#include "iovec-util.h"
+#include "iovec-wrapper.h"
 #include "json-util.h"
+#include "libfido2-util.h"
 #include "limits-util.h"
 #include "log.h"
 #include "logarithm.h"
@@ -100,6 +103,7 @@ int tpm2_pcr_bank_from_efi_active_legacy(uint32_t active_banks, uint16_t *ret) {
 }
 
 #if HAVE_TPM2
+static DLSYM_PROTOTYPE(Esys_Certify) = NULL;
 static DLSYM_PROTOTYPE(Esys_ContextLoad) = NULL;
 static DLSYM_PROTOTYPE(Esys_ContextSave) = NULL;
 static DLSYM_PROTOTYPE(Esys_Create) = NULL;
@@ -187,6 +191,7 @@ static int dlopen_tpm2_esys(int log_level) {
 
         r = dlopen_many_sym_or_warn(
                         &libtss2_esys_dl, "libtss2-esys.so.0", log_level,
+                        DLSYM_ARG(Esys_Certify),
                         DLSYM_ARG(Esys_ContextLoad),
                         DLSYM_ARG(Esys_ContextSave),
                         DLSYM_ARG(Esys_Create),
@@ -293,8 +298,10 @@ static int dlopen_tpm2_mu(int log_level) {
                         DLSYM_ARG(Tss2_MU_UINT32_Marshal));
 }
 
-_dlopen_loader_
-static int dlopen_tpm2_tcti_device(int log_level) {
+#endif
+
+int dlopen_tpm2_tcti_device(int log_level) {
+#if HAVE_TPM2
         static void *libtss2_tcti_device_dl = NULL;
 
         /* The "device" TCTI is the most relevant one, let's also load it explicitly on dlopen_tpm2(), even
@@ -306,9 +313,11 @@ static int dlopen_tpm2_tcti_device(int log_level) {
                         &libtss2_tcti_device_dl,
                         "libtss2-tcti-device.so.0",
                         log_level);
-}
-
+#else
+        return log_full_errno(log_level, SYNTHETIC_ERRNO(EOPNOTSUPP),
+                              "TPM2 support is not compiled in.");
 #endif
+}
 
 int dlopen_tpm2(int log_level) {
 #if HAVE_TPM2
@@ -326,9 +335,11 @@ int dlopen_tpm2(int log_level) {
         if (r < 0)
                 return r;
 
-        r = dlopen_tpm2_tcti_device(log_level);
-        if (r < 0)
-                return r;
+        /* The device TCTI is only needed to talk to a TPM, not for offline calculations (for example
+         * systemd-measure or ukify --policy-digest, often used in build environments without a TPM). Load
+         * it if available, so that tpm2_context_new() still finds it once dlopen() is blocked, but don't
+         * fail without it: tpm2_context_new() returns -ENOPKG if a TPM is actually accessed. */
+        (void) dlopen_tpm2_tcti_device(LOG_DEBUG);
 
         return 0;
 #else
@@ -817,7 +828,7 @@ static bool tpm2_get_capability_alg(Tpm2Context *c, TPM2_ALG_ID alg, TPMA_ALGORI
 }
 
 bool tpm2_supports_alg(Tpm2Context *c, TPM2_ALG_ID alg) {
-        return tpm2_get_capability_alg(c, alg, NULL);
+        return tpm2_get_capability_alg(c, alg, /* ret= */ NULL);
 }
 
 /* Get the TPMA_CC for a TPM2_CC. Returns true if the TPM supports the command and the TPMA_CC is provided,
@@ -840,7 +851,7 @@ static bool tpm2_get_capability_command(Tpm2Context *c, TPM2_CC command, TPMA_CC
 }
 
 bool tpm2_supports_command(Tpm2Context *c, TPM2_CC command) {
-        return tpm2_get_capability_command(c, command, NULL);
+        return tpm2_get_capability_command(c, command, /* ret= */ NULL);
 }
 
 /* Returns true if the TPM supports the ECC curve, otherwise false. */
@@ -1161,7 +1172,7 @@ int tpm2_context_new(const char *device, Tpm2Context **ret_context) {
                         return log_oom_debug();
         }
 
-        rc = sym_Esys_Initialize(&context->esys_context, context->tcti_context, NULL);
+        rc = sym_Esys_Initialize(&context->esys_context, context->tcti_context, /* abiVersion= */ NULL);
         if (rc != TSS2_RC_SUCCESS)
                 return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
                                        "Failed to initialize TPM context: %s", sym_Tss2_RC_Decode(rc));
@@ -2169,6 +2180,17 @@ static const TPM2_HANDLE ek_cert_nv_indexes[_TPM2_EK_TEMPLATE_MAX] = {
         [TPM2_EK_TEMPLATE_RSA_3072]             = 0x01C0001C,
 };
 
+/* Identifiers used to refer to EK profiles in the TPM2_EK_TEMPLATES= hwdb property. */
+static const char* const tpm2_ek_template_profile_table[_TPM2_EK_TEMPLATE_MAX] = {
+        [TPM2_EK_TEMPLATE_RSA_2048_LEGACY]      = "rsa-2048-legacy",
+        [TPM2_EK_TEMPLATE_ECC_NIST_P256_LEGACY] = "ecc-nist-p256-legacy",
+        [TPM2_EK_TEMPLATE_RSA_2048]             = "rsa-2048",
+        [TPM2_EK_TEMPLATE_ECC_NIST_P256]        = "ecc-nist-p256",
+        [TPM2_EK_TEMPLATE_ECC_NIST_P384]        = "ecc-nist-p384",
+        [TPM2_EK_TEMPLATE_RSA_3072]             = "rsa-3072",
+};
+DEFINE_STRING_TABLE_LOOKUP(tpm2_ek_template_profile, Tpm2EKTemplateProfile);
+
 #if HAVE_OPENSSL
 
 static const char* const ek_template_names[_TPM2_EK_TEMPLATE_MAX] = {
@@ -2180,10 +2202,89 @@ static const char* const ek_template_names[_TPM2_EK_TEMPLATE_MAX] = {
         [TPM2_EK_TEMPLATE_RSA_3072]             = "RSA 3072 (H-6)",
 };
 
+/* Acquires the udev device for the TPM this context is connected to, so that hwdb properties can be
+ * queried. Returns 1 on success, 0 if no device is available (i.e. not using the 'device' TCTI), or < 0 on
+ * error. */
+static int tpm2_context_get_device(Tpm2Context *c, sd_device **ret) {
+        int r;
+
+        assert(c);
+        assert(ret);
+
+        if (!streq_ptr(c->tcti_driver, "device")) {
+                log_debug("Not checking udev database, because not using 'device' TCTI.");
+                *ret = NULL;
+                return 0;
+        }
+
+        if (!c->tcti_param) {
+                log_debug("No device specified, not checking udev database.");
+                *ret = NULL;
+                return 0;
+        }
+
+        r = sd_device_new_from_devname(ret, c->tcti_param);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to acquire udev entry for device '%s': %m", c->tcti_param);
+
+        return 1;
+}
+
+/* Reads the TPM2_EK_TEMPLATES= hwdb property, which lists the EK templates supported by TPMs that do not
+ * have any provisioned EK certificate. The listed order has no meaning: we always use our own order of
+ * preference (see ek_template_preferences[] below). Unknown identifiers are ignored. If the property is set,
+ * it takes precedence over any EK certificates, which are then ignored entirely. Returns 1 if the property
+ * is set, with the supported profiles as a bitmask in ret, 0 if the property is not set or the udev device
+ * cannot be acquired, with ret set to 0, or < 0 on error. */
+static int tpm2_get_hwdb_ek_templates(Tpm2Context *c, uint32_t *ret) {
+        int r;
+
+        assert(c);
+        assert(ret);
+
+        *ret = 0;
+
+        _cleanup_(sd_device_unrefp) sd_device *d = NULL;
+        r = tpm2_context_get_device(c, &d);
+        if (r <= 0)
+                return 0;
+
+        const char *v;
+        r = sd_device_get_property_value(d, "TPM2_EK_TEMPLATES", &v);
+        if (r == -ENOENT) {
+                log_device_debug(d, "No TPM2_EK_TEMPLATES property for '%s'.", c->tcti_param);
+                return 0;
+        }
+        if (r < 0)
+                return log_device_debug_errno(d, r, "Failed to query TPM2_EK_TEMPLATES for '%s': %m", c->tcti_param);
+
+        uint32_t mask = 0;
+        for (const char *p = v;;) {
+                _cleanup_free_ char *word = NULL;
+
+                r = extract_first_word(&p, &word, /* separators= */ NULL, /* flags= */ 0);
+                if (r < 0)
+                        return log_device_debug_errno(d, r, "Failed to parse TPM2_EK_TEMPLATES property '%s': %m", v);
+                if (r == 0)
+                        break;
+
+                Tpm2EKTemplateProfile profile = tpm2_ek_template_profile_from_string(word);
+                if (profile < 0) {
+                        log_device_debug(d, "Ignoring unknown EK template '%s' in TPM2_EK_TEMPLATES property.", word);
+                        continue;
+                }
+
+                mask |= INDEX_TO_MASK(uint32_t, profile);
+        }
+
+        *ret = mask;
+        return mask != 0;
+}
+
 /* Read the EK certificate from its NV index for the specified EK profile. This returns 1 if there is a
  * valid certificate, 0 if no valid NV index exists, or < 0 if an error occurs. Note that this doesn't check
  * that the obtained certificate has the expected public key algorithm. */
-static int tpm2_read_ek_cert(
+int tpm2_read_ek_cert(
                 Tpm2Context *c,
                 const Tpm2Handle *session,
                 Tpm2EKTemplateProfile profile,
@@ -2229,7 +2330,7 @@ static int tpm2_read_ek_cert(
         if (!cert)
                 return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG),
                                        "Failed to parse EK certificate for template '%s' from NV index 0x%08" PRIx32 ": %s",
-                                       ek_template_names[profile], cert_index, sym_ERR_error_string(sym_ERR_get_error(), NULL));
+                                       ek_template_names[profile], cert_index, sym_ERR_error_string(sym_ERR_get_error(), /* buf= */ NULL));
 
         *ret_cert = TAKE_PTR(cert);
         return 1;
@@ -2568,8 +2669,296 @@ int tpm2_get_ek_template(
         return 0;
 }
 
-/* Get the EK. Returns 1 if found, 0 if there is no EK, or < 0 on error. Also see
- * tpm2_get_or_create_ek() below. */
+#if HAVE_OPENSSL
+/* Persistent handles where a pre-provisioned EK for each profile may be found. The "Registry of Reserved TPM
+ * 2.0 Handles and Localities" spec suggests that a persistent EK uses the same offset within the EK handle
+ * range as its certificate does within the EK certificate NV index range. We never persist EKs at these
+ * handles ourselves; they are only used to pick up EKs that were provisioned by the platform.
+ *
+ * The RSA 2048 (L-1) profile has no entry here: by convention, an EK with this profile lives at
+ * TPM2_EK_HANDLE (the only EK handle reserved by the "TCG TPM v2.0 Provisioning Guidance" spec) rather than
+ * at the handle its certificate offset would suggest. That's also where we persist the EK we create
+ * ourselves, and it is handled separately in tpm2_get_ek().
+ *
+ * https://trustedcomputinggroup.org/resource/registry/ */
+static const TPM2_HANDLE ek_persistent_handles[_TPM2_EK_TEMPLATE_MAX] = {
+        [TPM2_EK_TEMPLATE_ECC_NIST_P256_LEGACY] = 0x8101000AU,
+        [TPM2_EK_TEMPLATE_RSA_2048]             = 0x81010012U,
+        [TPM2_EK_TEMPLATE_ECC_NIST_P256]        = 0x81010014U,
+        [TPM2_EK_TEMPLATE_ECC_NIST_P384]        = 0x81010016U,
+        [TPM2_EK_TEMPLATE_RSA_3072]             = 0x8101001CU,
+};
+
+/* Our order of preference for EK templates, used both when looking for a pre-provisioned EK and when
+ * creating one. */
+static const Tpm2EKTemplateProfile ek_template_preferences[] = {
+        TPM2_EK_TEMPLATE_ECC_NIST_P384,
+        TPM2_EK_TEMPLATE_ECC_NIST_P256,
+        TPM2_EK_TEMPLATE_RSA_3072,
+        TPM2_EK_TEMPLATE_RSA_2048,
+        TPM2_EK_TEMPLATE_ECC_NIST_P256_LEGACY,
+        TPM2_EK_TEMPLATE_RSA_2048_LEGACY,
+};
+
+/* Checks that an object's public area matches the default EK template for the specified profile, ignoring
+ * the unique field. */
+static bool ek_public_matches_default_template(const TPMT_PUBLIC *public, Tpm2EKTemplateProfile profile) {
+        assert(public);
+        assert(profile >= 0);
+        assert(profile < _TPM2_EK_TEMPLATE_MAX);
+
+        TPMT_PUBLIC template;
+        tpm2_get_default_ek_template(profile, &template);
+
+        if (public->type != template.type ||
+            public->nameAlg != template.nameAlg ||
+            public->objectAttributes != template.objectAttributes)
+                return false;
+
+        if (memcmp_nn(public->authPolicy.buffer, public->authPolicy.size,
+                      template.authPolicy.buffer, template.authPolicy.size) != 0)
+                return false;
+
+        switch (public->type) {
+
+        case TPM2_ALG_RSA: {
+                const TPMS_RSA_PARMS *a = &public->parameters.rsaDetail, *b = &template.parameters.rsaDetail;
+
+                return a->symmetric.algorithm == b->symmetric.algorithm &&
+                        a->symmetric.keyBits.sym == b->symmetric.keyBits.sym &&
+                        a->symmetric.mode.sym == b->symmetric.mode.sym &&
+                        a->scheme.scheme == b->scheme.scheme &&
+                        a->keyBits == b->keyBits &&
+                        a->exponent == b->exponent;
+        }
+
+        case TPM2_ALG_ECC: {
+                const TPMS_ECC_PARMS *a = &public->parameters.eccDetail, *b = &template.parameters.eccDetail;
+
+                return a->symmetric.algorithm == b->symmetric.algorithm &&
+                        a->symmetric.keyBits.sym == b->symmetric.keyBits.sym &&
+                        a->symmetric.mode.sym == b->symmetric.mode.sym &&
+                        a->scheme.scheme == b->scheme.scheme &&
+                        a->curveID == b->curveID &&
+                        a->kdf.scheme == b->kdf.scheme;
+        }
+
+        default:
+                return false;
+        }
+}
+
+/* Checks that an object's public key matches the public key in the supplied EK certificate. Returns 1 if it
+ * matches, 0 if it doesn't or the certificate has no usable public key, or < 0 on error. */
+int tpm2_check_ek_matches_cert(const TPM2B_PUBLIC *public, const X509 *cert) {
+        int r;
+
+        assert(public);
+        assert(cert);
+
+        r = dlopen_libcrypto(LOG_DEBUG);
+        if (r < 0)
+                return r;
+
+        EVP_PKEY *cert_pkey = sym_X509_get0_pubkey(cert);
+        if (!cert_pkey) {
+                log_debug("Cannot get public key from EK certificate.");
+                return 0;
+        }
+
+        _cleanup_(EVP_PKEY_freep) EVP_PKEY *tpm_pkey = NULL;
+        r = tpm2_tpm2b_public_to_openssl_pkey(public, &tpm_pkey);
+        if (r == -EOPNOTSUPP)
+                return 0; /* Unsupported public key type, so we can't compare. */
+        if (r < 0)
+                return r;
+
+        if (sym_EVP_PKEY_eq(tpm_pkey, cert_pkey) != 1) {
+                log_debug("Object does not match EK certificate public key.");
+                return 0;
+        }
+
+        return 1;
+}
+
+/* Checks that an object is an EK for the specified profile, by comparing its public key with the profile's
+ * EK certificate stored in the TPM. Returns 1 if it matches, 0 if it doesn't or there is no usable
+ * certificate, or < 0 on error. */
+int tpm2_check_ek_matches_profile_cert(
+                Tpm2Context *c,
+                const Tpm2Handle *session,
+                Tpm2EKTemplateProfile profile,
+                const TPM2B_PUBLIC *public) {
+
+        int r;
+
+        assert(c);
+        assert(profile >= 0);
+        assert(profile < _TPM2_EK_TEMPLATE_MAX);
+        assert(public);
+
+        _cleanup_(X509_freep) X509 *cert = NULL;
+        r = tpm2_read_ek_cert(c, session, profile, &cert);
+        if (r == -EBADMSG)
+                return 0; /* Certificate populated but invalid. */
+        if (r < 0)
+                return r;
+        if (r == 0) {
+                log_debug("No EK certificate for template '%s'.", ek_template_names[profile]);
+                return 0;
+        }
+
+        return tpm2_check_ek_matches_cert(public, cert);
+}
+
+/* Checks that an object looks like an EK for the specified profile without an EK certificate, for TPMs where
+ * hwdb tells us there are none. The object must match the profile's default template, and must be a primary
+ * object in the endorsement hierarchy. Note that this cannot prove that the object is definitely a valid EK,
+ * because we don't know what unique area the key was created with. Returns 1 if the object is usable, 0 if
+ * not, or < 0 on error. */
+int tpm2_check_ek_is_default_primary(
+                Tpm2EKTemplateProfile profile,
+                const TPM2B_PUBLIC *public,
+                const TPM2B_NAME *name,
+                const TPM2B_NAME *qname) {
+
+        int r;
+
+        assert(profile >= 0);
+        assert(profile < _TPM2_EK_TEMPLATE_MAX);
+        assert(public);
+        assert(name);
+        assert(qname);
+
+        if (!ek_public_matches_default_template(&public->publicArea, profile)) {
+                log_debug("Object does not match default EK template '%s'.", ek_template_names[profile]);
+                return 0;
+        }
+
+        uint8_t hierarchy[sizeof(uint32_t)];
+        unaligned_write_be32(hierarchy, TPM2_RH_ENDORSEMENT);
+
+        struct iovec data[] = {
+                IOVEC_MAKE(hierarchy, sizeof(hierarchy)),
+                IOVEC_MAKE(name->name, name->size),
+        };
+        TPM2B_DIGEST digest = {};
+        r = tpm2_digest_many(public->publicArea.nameAlg, &digest, data, ELEMENTSOF(data), /* extend= */ false);
+        if (r < 0)
+                return r;
+
+        TPM2B_NAME expected_qname = {};
+        assert(sizeof(uint16_t) + digest.size <= sizeof(expected_qname.name));
+        unaligned_write_be16(expected_qname.name, public->publicArea.nameAlg);
+        memcpy(expected_qname.name + sizeof(uint16_t), digest.buffer, digest.size);
+        expected_qname.size = sizeof(uint16_t) + digest.size;
+
+        if (memcmp_nn(expected_qname.name, expected_qname.size, qname->name, qname->size) != 0) {
+                log_debug("Object is not a primary key in the endorsement hierarchy.");
+                return 0;
+        }
+
+        return 1;
+}
+
+/* Looks for an EK that was pre-provisioned by the platform at one of the profile specific persistent
+ * handles (see ek_persistent_handles[] above), in our order of preference, mirroring what
+ * tpm2_get_or_create_ek() does when creating a new EK. If TPM2_EK_TEMPLATES= is set in hwdb, only the handles
+ * for the listed profiles are checked, accepting an object that is a primary endorsement key created from
+ * the profile's default template, and EK certificates are ignored entirely. Otherwise, the handles for all
+ * profiles are checked, accepting an object whose public key matches the profile's EK certificate.
+ *
+ * Returns 1 if one was found, 0 if not, or < 0 on error. The return parameters are only set if one was
+ * found. */
+static int tpm2_find_preprovisioned_ek(
+                Tpm2Context *c,
+                const Tpm2Handle *session,
+                TPM2B_PUBLIC **ret_public,
+                TPM2B_NAME **ret_name,
+                TPM2B_NAME **ret_qname,
+                Tpm2Handle **ret_handle) {
+
+        int r;
+
+        assert(c);
+
+        /* Enumerate the populated handles in the EK range in one go, so that we don't have to probe each
+         * candidate individually. */
+        _cleanup_free_ TPM2_HANDLE *handles = NULL;
+        size_t n_handles = 0;
+        r = tpm2_get_capability_handles(c, TPM2_EK_HANDLE & ~UINT32_C(0xFFFF), 0x100, &handles, &n_handles);
+        if (r < 0)
+                return r;
+        if (n_handles == 0)
+                return 0;
+
+        uint32_t hwdb_profiles;
+        r = tpm2_get_hwdb_ek_templates(c, &hwdb_profiles);
+        if (r < 0)
+                return r;
+        bool use_hwdb = r > 0;
+
+        FOREACH_ELEMENT(p, ek_template_preferences) {
+                Tpm2EKTemplateProfile profile = *p;
+                TPM2_HANDLE index = ek_persistent_handles[profile];
+
+                if (use_hwdb && !BIT_SET(hwdb_profiles, profile))
+                        continue;
+
+                if (index == 0) /* RSA 2048 (L-1), see above. */
+                        continue;
+
+                bool populated = false;
+                for (size_t j = 0; j < n_handles; j++)
+                        if (handles[j] == index) {
+                                populated = true;
+                                break;
+                        }
+                if (!populated)
+                        continue;
+
+                _cleanup_(Esys_Freep) TPM2B_PUBLIC *public = NULL;
+                _cleanup_(Esys_Freep) TPM2B_NAME *name = NULL, *qname = NULL;
+                _cleanup_(tpm2_handle_freep) Tpm2Handle *handle = NULL;
+                r = tpm2_object_index_to_handle(c, index, session, &public, &name, &qname, &handle);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        continue;
+
+                if (use_hwdb)
+                        r = tpm2_check_ek_is_default_primary(profile, public, name, qname);
+                else
+                        r = tpm2_check_ek_matches_profile_cert(c, session, profile, public);
+                if (r < 0)
+                        return r;
+                if (r == 0) {
+                        log_debug("Ignoring object at 0x%08" PRIx32 " for template '%s'.",
+                                  index, ek_template_names[profile]);
+                        continue;
+                }
+
+                log_debug("Using pre-provisioned EK with template '%s' at 0x%08" PRIx32 "%s.",
+                          ek_template_names[profile], index, use_hwdb ? " from hwdb, without EK certificate" : "");
+
+                if (ret_public)
+                        *ret_public = TAKE_PTR(public);
+                if (ret_name)
+                        *ret_name = TAKE_PTR(name);
+                if (ret_qname)
+                        *ret_qname = TAKE_PTR(qname);
+                if (ret_handle)
+                        *ret_handle = TAKE_PTR(handle);
+                return 1;
+        }
+
+        return 0;
+}
+#endif
+
+/* Get the EK. This first looks for an EK that was pre-provisioned by the platform at a profile specific
+ * handle (see tpm2_find_preprovisioned_ek() above), and otherwise uses the one at TPM2_EK_HANDLE. Returns 1
+ * if found, 0 if there is no EK, or < 0 on error. Also see tpm2_get_or_create_ek() below. */
 int tpm2_get_ek(
                 Tpm2Context *c,
                 const Tpm2Handle *session,
@@ -2578,12 +2967,108 @@ int tpm2_get_ek(
                 TPM2B_NAME **ret_qname,
                 Tpm2Handle **ret_handle) {
 
+#if HAVE_OPENSSL
+        int r;
+
+        r = dlopen_libcrypto(LOG_DEBUG);
+        if (r < 0)
+                return r;
+
+        r = tpm2_find_preprovisioned_ek(c, session, ret_public, ret_name, ret_qname, ret_handle);
+        if (r != 0)
+                return r;
+
+        /* Note that, unlike the pre-provisioned EKs found above, whatever object is persisted at
+         * TPM2_EK_HANDLE is returned without any validation. This is inconsistent, but matches the
+         * behaviour from before pre-provisioned EKs were supported: if we rejected the object here,
+         * tpm2_get_or_create_ek() would try to persist a new EK at TPM2_EK_HANDLE, which would fail because
+         * the handle is occupied. We don't want to automatically evict an object that's already persisted
+         * there, in case it is in use by something else. */
         return tpm2_object_index_to_handle(c, TPM2_EK_HANDLE, session, ret_public, ret_name, ret_qname, ret_handle);
+#else
+        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "OpenSSL support is disabled.");
+#endif
 }
+
+#if HAVE_OPENSSL
+/* Creates a transient EK with the supplied template for the specified profile. If cert is non-NULL, the
+ * created EK must match its public key. Returns 1 and the transient handle on success, 0 if the template
+ * cannot be used, or < 0 on error. */
+static int tpm2_create_ek_for_profile(
+                Tpm2Context *c,
+                const Tpm2Handle *session,
+                Tpm2EKTemplateProfile profile,
+                const TPM2B_PUBLIC *template,
+                const X509 *cert,
+                Tpm2Handle **ret_handle) {
+
+        int r;
+
+        assert(c);
+        assert(profile >= 0);
+        assert(profile < _TPM2_EK_TEMPLATE_MAX);
+        assert(template);
+        assert(ret_handle);
+
+        /* Check that this template is supported. */
+        if (!tpm2_supports_alg(c, template->publicArea.type)) {
+                log_debug("Skipping EK creation with template '%s': unsupported object type", ek_template_names[profile]);
+                return 0;
+        }
+        if (!tpm2_supports_tpmt_public(c, &template->publicArea)) {
+                log_debug("Skipping EK creation with template '%s': unsupported template", ek_template_names[profile]);
+                return 0;
+        }
+        if (template->publicArea.type == TPM2_ALG_ECC && !tpm2_supports_ecc_curve(c, template->publicArea.parameters.eccDetail.curveID)) {
+                log_debug("Skipping EK creation with template '%s': unsupported curve", ek_template_names[profile]);
+                return 0;
+        }
+
+        /* Create the transient EK now. */
+        _cleanup_(tpm2_handle_freep) Tpm2Handle *transient_handle = NULL;
+        r = tpm2_create_primary(
+                        c,
+                        session,
+                        ESYS_TR_RH_ENDORSEMENT,
+                        template,
+                        /* sensitive= */ NULL,
+                        /* ret_public= */ NULL,
+                        &transient_handle);
+        if (r < 0)
+                return r;
+
+        if (cert) {
+                _cleanup_(Esys_Freep) TPM2B_PUBLIC *public = NULL;
+                r = tpm2_read_public(c, session, transient_handle, &public, /* ret_name= */ NULL, /* ret_qname= */ NULL);
+                if (r < 0)
+                        return r;
+
+                /* Check that the created EK has a public key that matches the one in the certificate. */
+                r = tpm2_check_ek_matches_cert(public, cert);
+                if (r < 0)
+                        return r;
+                if (r == 0) {
+                        log_debug("EK created with template '%s' does not match EKcert public key", ek_template_names[profile]);
+                        return 0;
+                }
+        }
+
+        *ret_handle = TAKE_PTR(transient_handle);
+        return 1;
+}
+#endif
 
 /* Get the EK, creating one if needed. This tries each of the supported templates in order of preference,
  * and will persist and return an EK created with the first template that has an EK certificate, and where
  * the created EK matches the certificate's public key.
+ *
+ * If the TPM2_EK_TEMPLATES= hwdb property is set for this TPM, EK certificates are ignored entirely, and
+ * the EK is instead created with the first of the listed templates in our order of preference, using the
+ * default templates (i.e. ignoring any template customization via NV indexes). This is intended for
+ * environments that don't have a provisioned EK certificate, such as some VMs.
+ *
+ * An existing EK is looked up with tpm2_get_ek(), which also picks up EKs pre-provisioned by the platform
+ * at profile specific handles. A newly created EK is only ever persisted at TPM2_EK_HANDLE.
  *
  * Returns 1 if a new EK was created and persisted, 0 if an EK already exists, or < 0 on error. */
 int tpm2_get_or_create_ek(
@@ -2608,107 +3093,75 @@ int tpm2_get_or_create_ek(
                 return 0; /* 0 → EK already set up */
 
         /* No EK, create and persist one */
-        static const Tpm2EKTemplateProfile profile_preferences[] = {
-                TPM2_EK_TEMPLATE_ECC_NIST_P384,
-                TPM2_EK_TEMPLATE_ECC_NIST_P256,
-                TPM2_EK_TEMPLATE_RSA_3072,
-                TPM2_EK_TEMPLATE_RSA_2048,
-                TPM2_EK_TEMPLATE_ECC_NIST_P256_LEGACY,
-                TPM2_EK_TEMPLATE_RSA_2048_LEGACY,
-        };
+        _cleanup_(tpm2_handle_freep) Tpm2Handle *transient_handle = NULL;
 
-        FOREACH_ELEMENT(p, profile_preferences) {
+        uint32_t hwdb_profiles;
+        r = tpm2_get_hwdb_ek_templates(c, &hwdb_profiles);
+        if (r < 0)
+                return r;
+        bool use_hwdb = r > 0;
+
+        FOREACH_ELEMENT(p, ek_template_preferences) {
                 Tpm2EKTemplateProfile profile = *p;
-
-                log_debug("Trying to create EK with template '%s'", ek_template_names[profile]);
-
-                /* Check if there is a certificate for this profile. */
-                _cleanup_(X509_freep) X509 *cert = NULL;
-                r = tpm2_read_ek_cert(c, session, profile, &cert);
-                if (r == -EBADMSG)
-                        continue; /* Certificate populated but invalid. */
-                if (r < 0)
-                        return r;
-                if (r == 0)
-                        continue; /* No certificate populated. */
-
-                EVP_PKEY *cert_pkey = sym_X509_get0_pubkey(cert);
-                if (!cert_pkey) {
-                        log_debug("Skipping EK creation with template '%s': cannot get EKcert public key", ek_template_names[profile]);
-                        continue;
-                }
-
-                /* Obtain the template for this profile. */
                 TPM2B_PUBLIC template = {
                         .size = sizeof(TPMT_PUBLIC),
                 };
-                r = tpm2_get_ek_template(c, session, profile, &template.publicArea);
-                if (r == -EBADMSG)
-                        continue; /* Custom template or nonce is invalid. */
-                if (r < 0)
-                        return r;
 
-                /* Check that this profile is supported. */
-                if (!tpm2_supports_alg(c, template.publicArea.type)) {
-                        log_debug("Skipping EK creation with template '%s': unsupported object type", ek_template_names[profile]);
-                        continue;
+                if (use_hwdb) {
+                        /* hwdb tells us which templates this TPM supports, ignore any EK certificates. */
+                        if (!BIT_SET(hwdb_profiles, profile))
+                                continue;
+
+                        log_debug("Trying to create EK with template '%s' from hwdb, without EK certificate", ek_template_names[profile]);
+
+                        tpm2_get_default_ek_template(profile, &template.publicArea);
+
+                        r = tpm2_create_ek_for_profile(c, session, profile, &template, /* cert= */ NULL, &transient_handle);
+                } else {
+                        log_debug("Trying to create EK with template '%s'", ek_template_names[profile]);
+
+                        /* Check if there is a certificate for this profile. */
+                        _cleanup_(X509_freep) X509 *cert = NULL;
+                        r = tpm2_read_ek_cert(c, session, profile, &cert);
+                        if (r == -EBADMSG)
+                                continue; /* Certificate populated but invalid. */
+                        if (r < 0)
+                                return r;
+                        if (r == 0)
+                                continue; /* No certificate populated. */
+
+                        /* Obtain the template for this profile, honouring any customization via NV indexes. */
+                        r = tpm2_get_ek_template(c, session, profile, &template.publicArea);
+                        if (r == -EBADMSG)
+                                continue; /* Custom template or nonce is invalid. */
+                        if (r < 0)
+                                return r;
+
+                        r = tpm2_create_ek_for_profile(c, session, profile, &template, cert, &transient_handle);
                 }
-                if (!tpm2_supports_tpmt_public(c, &template.publicArea)) {
-                        log_debug("Skipping EK creation with template '%s': unsupported template", ek_template_names[profile]);
-                        continue;
-                }
-                if (template.publicArea.type == TPM2_ALG_ECC && !tpm2_supports_ecc_curve(c, template.publicArea.parameters.eccDetail.curveID)) {
-                        log_debug("Skipping EK creation with template '%s': unsupported curve", ek_template_names[profile]);
-                        continue;
-                }
-
-                /* Create the transient EK now. */
-                _cleanup_(tpm2_handle_freep) Tpm2Handle *transient_handle = NULL;
-                r = tpm2_create_primary(
-                                c,
-                                session,
-                                ESYS_TR_RH_ENDORSEMENT,
-                                &template,
-                                /* sensitive= */ NULL,
-                                /* ret_public= */ NULL,
-                                &transient_handle);
                 if (r < 0)
                         return r;
-
-                _cleanup_(Esys_Freep) TPM2B_PUBLIC *public = NULL;
-                r = tpm2_read_public(c, session, transient_handle, &public, /* ret_name= */ NULL, /* ret_qname= */ NULL);
-                if (r < 0)
-                        return r;
-
-                /* Check that the created EK has a public key that matches the one in the certificate. */
-                _cleanup_(EVP_PKEY_freep) EVP_PKEY *tpm_pkey = NULL;
-                r = tpm2_tpm2b_public_to_openssl_pkey(public, &tpm_pkey);
-                if (r < 0)
-                        return r;
-
-                if (sym_EVP_PKEY_eq(tpm_pkey, cert_pkey) != 1) {
-                        log_debug("EK created with template '%s' does not match EKcert public key", ek_template_names[profile]);
-                        continue;
-                }
-
-                /* We've created a valid EK that is consistent with the supplied certificate, so persist this
-                 * one and return it. */
-                r = tpm2_persist_handle(c, transient_handle, session, TPM2_EK_HANDLE, /* ret_persistent_handle= */ NULL);
-                if (r < 0)
-                        return r;
-
-                r = tpm2_get_ek(c, session, ret_public, ret_name, ret_qname, ret_handle);
-                if (r < 0)
-                        return r;
-                if (r == 0)
-                        /* This should never happen. */
-                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "EK we just persisted couldn't be found.");
-
-                return 1; /* > 0 → EK newly set up */
+                if (r > 0)
+                        break;
         }
 
-        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
-                               "No usable EK certificate found for any supported template.");
+        if (!transient_handle)
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "No usable EK certificate or hwdb EK template found for any supported template.");
+
+        /* We've created a valid EK, so persist this one and return it. */
+        r = tpm2_persist_handle(c, transient_handle, session, TPM2_EK_HANDLE, /* ret_persistent_handle= */ NULL);
+        if (r < 0)
+                return r;
+
+        r = tpm2_object_index_to_handle(c, TPM2_EK_HANDLE, session, ret_public, ret_name, ret_qname, ret_handle);
+        if (r < 0)
+                return r;
+        if (r == 0)
+                /* This should never happen. */
+                return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "EK we just persisted couldn't be found.");
+
+        return 1; /* > 0 → EK newly set up */
 #else
         return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "OpenSSL support is disabled.");
 #endif
@@ -2858,7 +3311,7 @@ void tpm2_tpms_pcr_selection_move(TPMS_PCR_SELECTION *a, TPMS_PCR_SELECTION *b) 
                 return;
 
         tpm2_tpms_pcr_selection_add(a, b);
-        tpm2_tpms_pcr_selection_from_mask(0, b->hash, b);
+        tpm2_tpms_pcr_selection_from_mask(/* mask= */ 0, b->hash, b);
 }
 
 #define FOREACH_TPMS_PCR_SELECTION_IN_TPML_PCR_SELECTION(tpms, tpml)    \
@@ -3928,7 +4381,7 @@ int tpm2_pcr_read(
                                 ESYS_TR_NONE,
                                 ESYS_TR_NONE,
                                 &remaining,
-                                NULL,
+                                /* pcrUpdateCounter= */ NULL,
                                 &current_read,
                                 &current_values);
                 if (rc != TSS2_RC_SUCCESS)
@@ -3991,7 +4444,7 @@ int tpm2_pcr_read_missing_values(Tpm2Context *c, Tpm2PCRValue *pcr_values, size_
 
                 if (hash_count == 1 && pcr_values[0].hash == 0) {
                         uint32_t mask;
-                        r = tpm2_pcr_values_to_mask(pcr_values, n_pcr_values, 0, &mask);
+                        r = tpm2_pcr_values_to_mask(pcr_values, n_pcr_values, /* hash= */ 0, &mask);
                         if (r < 0)
                                 return r;
 
@@ -4009,7 +4462,7 @@ int tpm2_pcr_read_missing_values(Tpm2Context *c, Tpm2PCRValue *pcr_values, size_
                         continue;
 
                 TPML_PCR_SELECTION selection;
-                r = tpm2_tpml_pcr_selection_from_pcr_values(v, 1, &selection, NULL, NULL);
+                r = tpm2_tpml_pcr_selection_from_pcr_values(v, 1, &selection, /* ret_values= */ NULL, /* ret_n_values= */ NULL);
                 if (r < 0)
                         return r;
 
@@ -4712,7 +5165,7 @@ int tpm2_make_encryption_session(
                         ESYS_TR_NONE,
                         ESYS_TR_NONE,
                         ESYS_TR_NONE,
-                        NULL,
+                        /* nonceCaller= */ NULL,
                         TPM2_SE_HMAC,
                         &SESSION_TEMPLATE_SYM_AES_128_CFB,
                         TPM2_ALG_SHA256,
@@ -4810,7 +5263,7 @@ int tpm2_make_policy_session(
                         encryption_session ? encryption_session->esys_handle : ESYS_TR_NONE,
                         ESYS_TR_NONE,
                         ESYS_TR_NONE,
-                        NULL,
+                        /* nonceCaller= */ NULL,
                         TPM2_SE_POLICY,
                         &SESSION_TEMPLATE_SYM_AES_128_CFB,
                         TPM2_ALG_SHA256,
@@ -4876,15 +5329,36 @@ static int find_signature(
         JSON_VARIANT_ARRAY_FOREACH(i, b) {
                 _cleanup_free_ void *fpj_data = NULL, *polj_data = NULL;
                 const char *refj_data = NULL;
+                struct {
+                        sd_json_variant *pcrs;
+                        sd_json_variant *pkfp;
+                        sd_json_variant *ref;
+                        sd_json_variant *pol;
+                        sd_json_variant *sig;
+                } e = {};
                 sd_json_variant *maskj, *fpj, *sigj, *polj, *refj;
                 size_t fpj_size, polj_size;
                 uint32_t parsed_mask;
 
+                /* The fields are decoded below in order, and only as far as the entry matches */
+                static const sd_json_dispatch_field dispatch_table[] = {
+                        { "pcrs", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pcrs), 0 },
+                        { "pkfp", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pkfp), 0 },
+                        { "ref",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, ref),  0 },
+                        { "pol",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, pol),  0 },
+                        { "sig",  _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(e, sig),  0 },
+                        {}
+                };
+
                 if (!sd_json_variant_is_object(i))
                         return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Bank data element is not a JSON object");
 
+                r = sd_json_dispatch(i, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &e);
+                if (r < 0)
+                        return log_debug_errno(r, "Failed to parse bank data element: %m");
+
                 /* Check if the PCR mask matches our expectations */
-                maskj = sd_json_variant_by_key(i, "pcrs");
+                maskj = e.pcrs;
                 if (!maskj)
                         continue;
 
@@ -4896,7 +5370,7 @@ static int find_signature(
                         continue; /* Not for this PCR mask */
 
                 /* Then check if this is for the public key we operate with */
-                fpj = sd_json_variant_by_key(i, "pkfp");
+                fpj = e.pkfp;
                 if (!fpj)
                         continue;
 
@@ -4907,7 +5381,7 @@ static int find_signature(
                 if (memcmp_nn(fp, fp_size, fpj_data, fpj_size) != 0)
                         continue; /* Not for this public key */
 
-                refj = sd_json_variant_by_key(i, "ref");
+                refj = e.ref;
                 if (refj) {
                         refj_data = sd_json_variant_string(refj);
                         if (!refj_data)
@@ -4918,7 +5392,7 @@ static int find_signature(
                         continue;
 
                 /* Finally, check if this is for the PCR policy we expect this to be */
-                polj = sd_json_variant_by_key(i, "pol");
+                polj = e.pol;
                 if (!polj)
                         continue;
 
@@ -4932,7 +5406,7 @@ static int find_signature(
                 }
 
                 /* This entry matches all our expectations, now return the signature included in it */
-                sigj = sd_json_variant_by_key(i, "sig");
+                sigj = e.sig;
                 if (!sigj)
                         continue;
 
@@ -5307,7 +5781,7 @@ int tpm2_policy_signed_hmac_sha256(
                                        "Failed to determine NoneTPM of auth session: %s",
                                        sym_Tss2_RC_Decode(rc));
 
-        be32_t expiration = htobe64(0);
+        be32_t expiration = htobe64(/* value= */ 0);
         const TPM2B_DIGEST cpHashA = {};  /* For now, we do not make use of the cpHashA stuff */
         const TPM2B_NONCE policyRef = {}; /* ditto, we do not bother with policyRef */
 
@@ -5496,55 +5970,80 @@ int tpm2_policy_authorize_nv(
         return tpm2_get_policy_digest(c, session, ret_policy_digest);
 }
 
-int tpm2_policy_or(
-                Tpm2Context *c,
-                const Tpm2Handle *session,
-                const TPM2B_DIGEST *branches, size_t n_branches,
-                TPM2B_DIGEST **ret_policy_digest) {
+/* TPM2_PolicyOR() takes at most TPM2_POLICY_OR_MAX_BRANCHES digests. To support more alternatives we nest
+ * ORs into a balanced tree with that fanout. All leaves are at the same depth and the upper levels contain
+ * only ORs, as the TCG TSS JSON policy format requires. The exact partition below is part of the on-disk
+ * policy format: sealing (tpm2_calculate_policy_or()) and unsealing (tpm2_policy_or()) must derive the same
+ * tree forever, so group sizes and ordering must not change. */
 
-        TPML_DIGEST hash_list;
-        TSS2_RC rc;
-
-        assert(c);
-        assert(session);
-
-        if (n_branches > ELEMENTSOF(hash_list.digests))
-                return -EOPNOTSUPP;
-
-        log_debug("Submitting OR policy.");
-
-        hash_list = (TPML_DIGEST) {
-                .count = n_branches,
-        };
-
-        memcpy(hash_list.digests, branches, n_branches * sizeof(TPM2B_DIGEST));
-
-        if (DEBUG_LOGGING)
-                for (size_t i = 0; i < hash_list.count; i++) {
-                        _cleanup_free_ char *h = hexmem(hash_list.digests[i].buffer, hash_list.digests[i].size);
-                        log_debug("Submitting OR Branch #%zu: %s", i, h);
-                }
-
-        rc = sym_Esys_PolicyOR(
-                        c->esys_context,
-                        session->esys_handle,
-                        ESYS_TR_NONE,
-                        ESYS_TR_NONE,
-                        ESYS_TR_NONE,
-                        &hash_list);
-        if ((rc & ~(TPM2_RC_N_MASK|TPM2_RC_P)) == TPM2_RC_VALUE) /* Return a recognizable error if none of the OR branches matched */
-                return log_debug_errno(SYNTHETIC_ERRNO(ENOANO),
-                                       "None of the PolicyOR branches matched the current policy state.");
-        if (rc != TSS2_RC_SUCCESS)
-                return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
-                                       "Failed to add OR policy to TPM: %s",
-                                       sym_Tss2_RC_Decode(rc));
-
-        return tpm2_get_policy_digest(c, session, ret_policy_digest);
+/* Number of ORs needed to combine 'n' nodes into one level up. */
+static size_t tpm2_policy_or_tree_n_groups(size_t n) {
+        return DIV_ROUND_UP(n, TPM2_POLICY_OR_MAX_BRANCHES);
 }
 
-/* Extend 'digest' with the PolicyOR calculated hash. */
-int tpm2_calculate_policy_or(const TPM2B_DIGEST *branches, size_t n_branches, TPM2B_DIGEST *digest) {
+/* Number of nested OR levels needed to collapse 'n' branches into one digest. A flat OR (n <= 8) has
+ * depth 1, i.e. one level, and the tree has depth+1 levels in total including the leaves. Because the fanout
+ * is TPM2_POLICY_OR_MAX_BRANCHES, depth 'd' supports up to TPM2_POLICY_OR_MAX_BRANCHES^d alternatives, i.e.
+ * TPM2_POLICY_OR_MAX_DEPTH = 5 levels allow up to 8^5 = 32768 alternatives per PCR. */
+static size_t tpm2_policy_or_tree_depth(size_t n) {
+        size_t depth = 0;
+
+        while (n > 1) {
+                n = tpm2_policy_or_tree_n_groups(n);
+                depth++;
+        }
+
+        return depth;
+}
+
+/* Whether a PolicyOR expression over 'n' branches stays within TPM2_POLICY_OR_MAX_DEPTH levels. Callers use
+ * this to reject overly large branch lists before they build them, so that the offending PCR can be named
+ * and no work is wasted on the TPM round trips preceding it. */
+static bool tpm2_policy_or_branches_supported(size_t n) {
+        return n > 0 && tpm2_policy_or_tree_depth(n) <= TPM2_POLICY_OR_MAX_DEPTH;
+}
+
+/* Distribute 'n' nodes evenly over tpm2_policy_or_tree_n_groups(n) groups, with the first n%g groups getting
+ * one extra node. This avoids single-branch ORs. Return the slice [*ret_start, *ret_start + *ret_size) held
+ * by group 'group'. */
+static void tpm2_policy_or_tree_group_slice(size_t n, size_t group, size_t *ret_start, size_t *ret_size) {
+        size_t g, base, rem;
+
+        assert(n > 0);
+        assert(ret_start);
+        assert(ret_size);
+
+        g = tpm2_policy_or_tree_n_groups(n);
+        base = n / g;
+        rem = n % g;
+
+        *ret_size = base + (group < rem);
+        *ret_start = group < rem ? group * (base + 1) :
+                                   rem * (base + 1) + (group - rem) * base;
+}
+
+/* Inverse of tpm2_policy_or_tree_group_slice(): return which group of a level with 'n' nodes holds 'index'. */
+static size_t tpm2_policy_or_tree_group_of(size_t n, size_t index) {
+        size_t g, base, rem, first_big;
+
+        assert(n > 0);
+        assert(index < n);
+
+        g = tpm2_policy_or_tree_n_groups(n);
+        base = n / g;
+        rem = n % g;
+        first_big = rem * (base + 1);
+
+        return index < first_big ? index / (base + 1) :
+                                   rem + (index - first_big) / base;
+}
+
+/* Extend 'digest' with the PolicyOR calculated hash, for a single flat OR with 1…8 branches. */
+static int tpm2_calculate_policy_or_flat(
+                const TPM2B_DIGEST *branches,
+                size_t n_branches,
+                TPM2B_DIGEST *digest) {
+
         TPM2_CC command = TPM2_CC_PolicyOR;
         TSS2_RC rc;
         int r;
@@ -5554,10 +6053,10 @@ int tpm2_calculate_policy_or(const TPM2B_DIGEST *branches, size_t n_branches, TP
 
         if (n_branches == 0)
                 return -EINVAL;
+        if (n_branches > TPM2_POLICY_OR_MAX_BRANCHES)
+                return -E2BIG;
         if (n_branches == 1)
                 log_warning("PolicyOR with a single branch submitted, this is weird.");
-        if (n_branches > 8)
-                return -E2BIG;
 
         r = dlopen_tpm2(LOG_ERR);
         if (r < 0)
@@ -5597,6 +6096,216 @@ int tpm2_calculate_policy_or(const TPM2B_DIGEST *branches, size_t n_branches, TP
 
         tpm2_log_debug_digest(digest, "PolicyOR calculated digest");
 
+        return 0;
+}
+
+/* A fully materialized balanced PolicyOR tree: levels[0] are the n_level[0] leaves, and the last level holds
+ * exactly one digest (the root). Intermediate levels hold the flat OR of each group of the level below. */
+typedef struct Tpm2PolicyORTree {
+        TPM2B_DIGEST **levels;
+        size_t *n_level;
+        size_t n_levels;
+} Tpm2PolicyORTree;
+
+static void tpm2_policy_or_tree_done(Tpm2PolicyORTree *t) {
+        if (!t)
+                return;
+
+        if (t->levels)
+                for (size_t i = 0; i < t->n_levels; i++)
+                        free(t->levels[i]);
+
+        free(t->levels);
+        free(t->n_level);
+        *t = (Tpm2PolicyORTree) {};
+}
+
+static int tpm2_policy_or_tree_build(
+                const TPM2B_DIGEST *branches,
+                size_t n_branches,
+                Tpm2PolicyORTree *ret) {
+
+        size_t depth;
+        int r;
+
+        assert(branches);
+        assert(n_branches > TPM2_POLICY_OR_MAX_BRANCHES);
+        assert(ret);
+
+        depth = tpm2_policy_or_tree_depth(n_branches);
+        if (depth > TPM2_POLICY_OR_MAX_DEPTH)
+                return log_error_errno(SYNTHETIC_ERRNO(E2BIG),
+                                       "PolicyOR tree for %zu branches exceeds %u levels.",
+                                       n_branches, TPM2_POLICY_OR_MAX_DEPTH);
+
+        _cleanup_(tpm2_policy_or_tree_done) Tpm2PolicyORTree tree = {
+                .n_levels = depth + 1,
+        };
+
+        tree.levels = new0(TPM2B_DIGEST*, tree.n_levels);
+        tree.n_level = new0(size_t, tree.n_levels);
+        if (!tree.levels || !tree.n_level)
+                return log_oom_debug();
+
+        tree.n_level[0] = n_branches;
+        tree.levels[0] = newdup(TPM2B_DIGEST, branches, n_branches);
+        if (!tree.levels[0])
+                return log_oom_debug();
+
+        for (size_t i = 0; i + 1 < tree.n_levels; i++) {
+                size_t n_groups = tpm2_policy_or_tree_n_groups(tree.n_level[i]);
+
+                tree.n_level[i + 1] = n_groups;
+                tree.levels[i + 1] = new0(TPM2B_DIGEST, n_groups);
+                if (!tree.levels[i + 1])
+                        return log_oom_debug();
+
+                for (size_t g = 0; g < n_groups; g++) {
+                        size_t start, size;
+
+                        tree.levels[i + 1][g].size = SHA256_DIGEST_SIZE;
+
+                        tpm2_policy_or_tree_group_slice(tree.n_level[i], g, &start, &size);
+                        r = tpm2_calculate_policy_or_flat(
+                                        tree.levels[i] + start,
+                                        size,
+                                        &tree.levels[i + 1][g]);
+                        if (r < 0)
+                                return r;
+                }
+        }
+
+        *ret = TAKE_STRUCT(tree);
+        return 0;
+}
+
+/* Submit a single flat PolicyOR (1…8 branches) to the TPM. */
+static int tpm2_policy_or_submit_flat(
+                Tpm2Context *c,
+                const Tpm2Handle *session,
+                const TPM2B_DIGEST *branches,
+                size_t n_branches) {
+
+        TPML_DIGEST hash_list;
+        TSS2_RC rc;
+
+        assert_cc(ELEMENTSOF(((TPML_DIGEST) {}).digests) == TPM2_POLICY_OR_MAX_BRANCHES);
+
+        assert(c);
+        assert(session);
+        assert(n_branches <= TPM2_POLICY_OR_MAX_BRANCHES);
+
+        log_debug("Submitting OR policy.");
+
+        hash_list = (TPML_DIGEST) {
+                .count = n_branches,
+        };
+
+        memcpy(hash_list.digests, branches, n_branches * sizeof(TPM2B_DIGEST));
+
+        if (DEBUG_LOGGING)
+                for (size_t i = 0; i < hash_list.count; i++) {
+                        _cleanup_free_ char *h = hexmem(hash_list.digests[i].buffer, hash_list.digests[i].size);
+                        log_debug("Submitting OR Branch #%zu: %s", i, h);
+                }
+
+        rc = sym_Esys_PolicyOR(
+                        c->esys_context,
+                        session->esys_handle,
+                        ESYS_TR_NONE,
+                        ESYS_TR_NONE,
+                        ESYS_TR_NONE,
+                        &hash_list);
+        if (TPM2_RC_IS_POLICY_OR_NO_MATCH(rc)) /* Return a recognizable error if none of the OR branches matched */
+                return log_debug_errno(SYNTHETIC_ERRNO(ENOANO),
+                                       "None of the PolicyOR branches matched the current policy state.");
+        if (rc != TSS2_RC_SUCCESS)
+                return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
+                                       "Failed to add OR policy to TPM: %s",
+                                       sym_Tss2_RC_Decode(rc));
+
+        return 0;
+}
+
+int tpm2_policy_or(
+                Tpm2Context *c,
+                const Tpm2Handle *session,
+                const TPM2B_DIGEST *branches, size_t n_branches,
+                TPM2B_DIGEST **ret_policy_digest) {
+
+        int r;
+
+        assert(c);
+        assert(session);
+
+        if (n_branches <= TPM2_POLICY_OR_MAX_BRANCHES) {
+                r = tpm2_policy_or_submit_flat(c, session, branches, n_branches);
+                if (r < 0)
+                        return r;
+
+                return tpm2_get_policy_digest(c, session, ret_policy_digest);
+        }
+
+        _cleanup_(tpm2_policy_or_tree_done) Tpm2PolicyORTree tree = {};
+        r = tpm2_policy_or_tree_build(branches, n_branches, &tree);
+        if (r < 0)
+                return r;
+
+        /* The immediately preceding policy command (typically PolicyPCR) left the session digest equal to
+         * one of our leaves. Find it, then walk from it up to the root, one OR per level. */
+        _cleanup_(Esys_Freep) TPM2B_DIGEST *current = NULL;
+        r = tpm2_get_policy_digest(c, session, &current);
+        if (r < 0)
+                return r;
+
+        size_t index = SIZE_MAX;
+        for (size_t i = 0; i < tree.n_level[0]; i++)
+                if (memcmp_nn(tree.levels[0][i].buffer, tree.levels[0][i].size,
+                              current->buffer, current->size) == 0) {
+                        index = i;
+                        break;
+                }
+
+        if (index == SIZE_MAX)
+                return log_debug_errno(SYNTHETIC_ERRNO(ENOANO),
+                                       "None of the PolicyOR branches matched the current policy state.");
+
+        for (size_t i = 0; i + 1 < tree.n_levels; i++) {
+                size_t group, start, size;
+
+                /* PolicyOR can only fail with TPM2_RC_VALUE if the session digest is not one of the submitted
+                 * digests. Every slice we submit does contain it: level 0's slice contains the leaf we just
+                 * matched, and after each OR the session digest is exactly levels[i + 1][group], which the
+                 * slice for the next level contains by construction. */
+                group = tpm2_policy_or_tree_group_of(tree.n_level[i], index);
+                tpm2_policy_or_tree_group_slice(tree.n_level[i], group, &start, &size);
+
+                r = tpm2_policy_or_submit_flat(c, session, tree.levels[i] + start, size);
+                if (r < 0)
+                        return r;
+
+                index = group;
+        }
+
+        return tpm2_get_policy_digest(c, session, ret_policy_digest);
+}
+
+/* Extend 'digest' with the PolicyOR calculated hash. */
+int tpm2_calculate_policy_or(const TPM2B_DIGEST *branches, size_t n_branches, TPM2B_DIGEST *digest) {
+        assert(digest);
+        assert(digest->size == SHA256_DIGEST_SIZE);
+
+        if (n_branches <= TPM2_POLICY_OR_MAX_BRANCHES)
+                return tpm2_calculate_policy_or_flat(branches, n_branches, digest);
+
+        _cleanup_(tpm2_policy_or_tree_done) Tpm2PolicyORTree tree = {};
+        int r;
+
+        r = tpm2_policy_or_tree_build(branches, n_branches, &tree);
+        if (r < 0)
+                return r;
+
+        *digest = tree.levels[tree.n_levels - 1][0];
         return 0;
 }
 
@@ -5680,7 +6389,7 @@ int tpm2_policy_pcr(
                         ESYS_TR_NONE,
                         ESYS_TR_NONE,
                         ESYS_TR_NONE,
-                        NULL,
+                        /* pcrDigest= */ NULL,
                         pcr_selection);
         if (rc == TPM2_RC_PCR_CHANGED)
                 return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN),
@@ -5774,6 +6483,95 @@ static void tpm2_make_policy_ref(const char *policy_ref, TPM2B_NONCE *ret_policy
         ret_policy_ref->size = SHA256_DIGEST_SIZE;
 }
 
+static int signature_to_tpm2_tpmt(
+                const TPM2B_PUBLIC *public,
+                const void *signature_raw,
+                size_t signature_size,
+                TPMT_SIGNATURE *ret_signature) {
+        if (signature_size == 0)
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Signature is empty.");
+        assert(public);
+        assert(signature_raw);
+        assert(ret_signature);
+
+        int r;
+        switch (public->publicArea.type) {
+#if HAVE_OPENSSL
+        case TPM2_ALG_ECC: {
+                r = dlopen_libcrypto(LOG_DEBUG);
+                if (r < 0)
+                        return r;
+
+                /* d2i_ECDSA_SIG updates the pointer to right after the parsed structure. Make a copy that
+                 * can be modified without side effects. */
+                const unsigned char *sigp = signature_raw;
+                _cleanup_(ECDSA_SIG_freep) ECDSA_SIG *esig = NULL;
+                esig = sym_d2i_ECDSA_SIG(/* a= */ NULL, &sigp, signature_size);
+                if (!esig)
+                        return log_openssl_errors(LOG_DEBUG,
+                                                  "Failed to parse ECC signature (should be DER).");
+
+                const BIGNUM *bn_r = sym_ECDSA_SIG_get0_r(esig);
+                if (!bn_r)
+                        return log_openssl_errors(LOG_DEBUG, "Failed to get R.");
+                _cleanup_(iovec_done) struct iovec iov_r = {};
+                if (iovec_alloc(sym_BN_num_bytes(bn_r), &iov_r))
+                        return log_oom_debug();
+                r = sym_BN_bn2bin(bn_r, iov_r.iov_base);
+                if (r != (int) iov_r.iov_len)
+                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Failed to format R.");
+
+                const BIGNUM *bn_s = sym_ECDSA_SIG_get0_s(esig);
+                if (!bn_s)
+                        return log_openssl_errors(LOG_DEBUG, "Failed to get S.");
+                _cleanup_(iovec_done) struct iovec iov_s = {};
+                if (iovec_alloc(sym_BN_num_bytes(bn_s), &iov_s))
+                        return log_oom_debug();
+                r = sym_BN_bn2bin(bn_s, iov_s.iov_base);
+                if (r != (int) iov_s.iov_len)
+                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Failed to format S.");
+
+                r = TPM2B_ECC_PARAMETER_CHECK_SIZE(iov_r.iov_len);
+                if (r < 0)
+                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
+                                               "R is larger than buffer.");
+                r = TPM2B_ECC_PARAMETER_CHECK_SIZE(iov_s.iov_len);
+                if (r < 0)
+                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
+                                               "S is larger than buffer.");
+
+                *ret_signature = (TPMT_SIGNATURE) {
+                        .sigAlg = TPM2_ALG_ECDSA,
+                        .signature.ecdsa = {
+                                .hash = TPM2_ALG_SHA256,
+                                .signatureR = TPM2B_ECC_PARAMETER_MAKE(iov_r.iov_base, iov_r.iov_len),
+                                .signatureS = TPM2B_ECC_PARAMETER_MAKE(iov_s.iov_base, iov_s.iov_len),
+                        },
+                };
+                return 0;
+        }
+#endif /* HAVE_OPENSSL */
+        case TPM2_ALG_RSA: {
+                r = TPM2B_PUBLIC_KEY_RSA_CHECK_SIZE(signature_size);
+                if (r < 0)
+                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
+                                               "Signature larger than buffer.");
+
+                *ret_signature = (TPMT_SIGNATURE) {
+                        .sigAlg = TPM2_ALG_RSASSA,
+                        .signature.rsassa = {
+                                .hash = TPM2_ALG_SHA256,
+                                .sig = TPM2B_PUBLIC_KEY_RSA_MAKE(signature_raw, signature_size),
+                        },
+                };
+                return 0;
+        }
+        default:
+                return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "Unsupported signing key type 0x%" PRIx16, public->publicArea.type);
+        }
+}
+
 static int tpm2_policy_authorize(
                 Tpm2Context *c,
                 const Tpm2Handle *session,
@@ -5797,7 +6595,7 @@ static int tpm2_policy_authorize(
         log_debug("Adding PCR signature policy.");
 
         _cleanup_(tpm2_handle_freep) Tpm2Handle *pubkey_handle = NULL;
-        r = tpm2_load_external(c, NULL, public, NULL, &pubkey_handle);
+        r = tpm2_load_external(c, /* session= */ NULL, public, /* private= */ NULL, &pubkey_handle);
         if (r < 0)
                 return r;
 
@@ -5835,8 +6633,8 @@ static int tpm2_policy_authorize(
                 if (r < 0)
                         return r;
 
-                /* TPM2_VerifySignature() will only verify the RSA part of the RSA+SHA256 signature,
-                 * hence we need to do the SHA256 part ourselves, first */
+                /* TPM2_VerifySignature() will only verify asymmetric crypto part of the signature, hence we
+                 * need to do the SHA256 part ourselves, first */
                 _cleanup_(iovec_done) struct iovec tbs_data = {};
                 r = tpm2_make_policy_authorize_tbs_data(approved_policy, policy_ref, &tbs_data);
                 if (r < 0)
@@ -5847,17 +6645,10 @@ static int tpm2_policy_authorize(
                 if (r < 0)
                         return r;
 
-                r = TPM2B_PUBLIC_KEY_RSA_CHECK_SIZE(signature_size);
-                if (r < 0)
-                        return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Signature larger than buffer.");
-
-                TPMT_SIGNATURE policy_signature = {
-                        .sigAlg = TPM2_ALG_RSASSA,
-                        .signature.rsassa = {
-                                .hash = TPM2_ALG_SHA256,
-                                .sig = TPM2B_PUBLIC_KEY_RSA_MAKE(signature_raw, signature_size),
-                        },
-                };
+                TPMT_SIGNATURE policy_signature;
+                r = signature_to_tpm2_tpmt(public, signature_raw, signature_size, &policy_signature);
+                if (r != 0)
+                        return r;
 
                 rc = sym_Esys_VerifySignature(
                                 c->esys_context,
@@ -6000,7 +6791,7 @@ static int tpm2_build_sealing_policy(
         if (pubkey_pcr_mask != 0) {
                 TPML_PCR_SELECTION pcr_selection;
                 tpm2_tpml_pcr_selection_from_mask(pubkey_pcr_mask, (TPMI_ALG_HASH)pcr_bank, &pcr_selection);
-                r = tpm2_policy_authorize(c, session, &pcr_selection, public, pubkey_policy_ref, fp, fp_size, signature_json, NULL);
+                r = tpm2_policy_authorize(c, session, &pcr_selection, public, pubkey_policy_ref, fp, fp_size, signature_json, /* ret_policy_digest= */ NULL);
                 if (r < 0)
                         return r;
         }
@@ -6027,7 +6818,7 @@ static int tpm2_build_sealing_policy(
                                 c,
                                 session,
                                 nv_handle,
-                                NULL);
+                                /* ret_policy_digest= */ NULL);
                 if (r < 0)
                         return r;
         }
@@ -6035,13 +6826,13 @@ static int tpm2_build_sealing_policy(
         if (hash_pcr_mask != 0) {
                 TPML_PCR_SELECTION pcr_selection;
                 tpm2_tpml_pcr_selection_from_mask(hash_pcr_mask, (TPMI_ALG_HASH)pcr_bank, &pcr_selection);
-                r = tpm2_policy_pcr(c, session, &pcr_selection, NULL);
+                r = tpm2_policy_pcr(c, session, &pcr_selection, /* ret_policy_digest= */ NULL);
                 if (r < 0)
                         return r;
         }
 
         if (use_pin) {
-                r = tpm2_policy_auth_value(c, session, NULL);
+                r = tpm2_policy_auth_value(c, session, /* ret_policy_digest= */ NULL);
                 if (r < 0)
                         return r;
         }
@@ -6453,13 +7244,9 @@ int tpm2_serialize(
 
         /* Make a copy since we don't want the caller to understand that ESYS allocated the pointer.
          * It would make tracking what deallocator to use for the result in which context a PITA. */
-        struct iovec v;
-        v.iov_base = memdup(serialized, size);
-        if (!v.iov_base)
+        if (!iovec_memdup(&IOVEC_MAKE(serialized, size), ret))
                 return log_oom_debug();
-        v.iov_len = size;
 
-        *ret = v;
         return 0;
 }
 
@@ -7533,7 +8320,7 @@ int tpm2_unseal(Tpm2Context *c,
                          * tpmKey is verified. In the non-srk model, with pin, the bindKey provides
                          * protections. */
                         _cleanup_(tpm2_handle_freep) Tpm2Handle *hmac_key = NULL;
-                        r = tpm2_load(c, primary_handle, NULL, &public, &private, &hmac_key);
+                        r = tpm2_load(c, primary_handle, /* session= */ NULL, &public, &private, &hmac_key);
                         if (r < 0)
                                 return r;
 
@@ -7908,8 +8695,7 @@ int tpm2_define_data_nv_index(
         for (size_t offset = 0; offset < data->iov_len;) {
                 size_t chunk_size = MIN(data->iov_len - offset, max_buffer_size);
 
-                TPM2B_MAX_NV_BUFFER buffer = { .size = chunk_size };
-                memcpy(buffer.buffer, (const uint8_t*) data->iov_base + offset, chunk_size);
+                TPM2B_MAX_NV_BUFFER buffer = TPM2B_MAX_NV_BUFFER_MAKE((const uint8_t*) data->iov_base + offset, chunk_size);
 
                 rc = sym_Esys_NV_Write(
                                 c->esys_context,
@@ -8269,10 +9055,7 @@ static int tpm2_extend_nvpcr_nv_index(
         if (digest->iov_len > sizeof_field(TPM2B_MAX_NV_BUFFER, buffer))
                 return log_debug_errno(SYNTHETIC_ERRNO(E2BIG), "Hash value to extend too long.");
 
-        TPM2B_MAX_NV_BUFFER buf = {
-                .size = digest->iov_len,
-        };
-        memcpy(buf.buffer, digest->iov_base, digest->iov_len);
+        TPM2B_MAX_NV_BUFFER buf = TPM2B_MAX_NV_BUFFER_MAKE(digest->iov_base, digest->iov_len);
 
         rc = sym_Esys_NV_Extend(
                         c->esys_context,
@@ -8466,7 +9249,7 @@ int tpm2_unseal_data(
                 return r;
 
         _cleanup_(tpm2_handle_freep) Tpm2Handle *what = NULL;
-        r = tpm2_load(c, primary_handle, NULL, &public, &private, &what);
+        r = tpm2_load(c, primary_handle, /* session= */ NULL, &public, &private, &what);
         if (r < 0)
                 return r;
 
@@ -8485,14 +9268,9 @@ int tpm2_unseal_data(
                 return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
                                        "Failed to unseal data: %s", sym_Tss2_RC_Decode(rc));
 
-        _cleanup_(iovec_done) struct iovec d = {
-                .iov_base = memdup(unsealed->buffer, unsealed->size),
-                .iov_len = unsealed->size,
-        };
-        if (!d.iov_base)
+        if (!iovec_memdup(&IOVEC_MAKE(unsealed->buffer, unsealed->size), ret_data))
                 return log_oom_debug();
 
-        *ret_data = TAKE_STRUCT(d);
         return 0;
 }
 #endif /* HAVE_TPM2 */
@@ -8684,9 +9462,9 @@ static int tpm2_userspace_log_open(void) {
         /* We use access mode 0600 here (even though the measurements should not strictly be confidential),
          * because we use BSD file locking on it, and if anyone but root can access the file they can also
          * lock it, which we want to avoid. */
-        fd = open(e, O_CREAT|O_WRONLY|O_CLOEXEC|O_NOCTTY|O_NOFOLLOW, 0600);
+        fd = xopenat_full(AT_FDCWD, e, O_CREAT|O_WRONLY|O_NOCTTY|O_NOFOLLOW, /* xopen_flags= */ 0, 0600);
         if (fd < 0)
-                return log_debug_errno(errno, "Failed to open TPM log file '%s' for writing, ignoring: %m", e);
+                return log_debug_errno(fd, "Failed to open TPM log file '%s' for writing, ignoring: %m", e);
 
         if (flock(fd, LOCK_EX) < 0)
                 return log_debug_errno(errno, "Failed to lock TPM log file '%s', ignoring: %m", e);
@@ -8910,9 +9688,9 @@ int tpm2_pcr_extend_bytes(
                  * some unrelated purpose, who knows). Hence we instead measure an HMAC signature of a
                  * private non-secret string instead. */
                 if (iovec_is_set(secret) > 0) {
-                        if (!sym_HMAC(implementation, secret->iov_base, secret->iov_len, data->iov_base, data->iov_len, (unsigned char*) &values.digests[values.count].digest, NULL))
+                        if (!sym_HMAC(implementation, secret->iov_base, secret->iov_len, data->iov_base, data->iov_len, (unsigned char*) &values.digests[values.count].digest, /* md_len= */ NULL))
                                 return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Failed to calculate HMAC of data to measure.");
-                } else if (sym_EVP_Digest(data->iov_base, data->iov_len, (unsigned char*) &values.digests[values.count].digest, NULL, implementation, NULL) != 1)
+                } else if (sym_EVP_Digest(data->iov_base, data->iov_len, (unsigned char*) &values.digests[values.count].digest, /* size= */ NULL, implementation, /* impl= */ NULL) != 1)
                         return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Failed to hash data to measure.");
 
                 values.count++;
@@ -9335,9 +10113,9 @@ static int nvpcr_extend_bytes(
                 data = &iovec_empty;
 
         if (iovec_is_set(secret)) {
-                if (!sym_HMAC(implementation, secret->iov_base, secret->iov_len, data->iov_base, data->iov_len, digest.iov_base, NULL))
+                if (!sym_HMAC(implementation, secret->iov_base, secret->iov_len, data->iov_base, data->iov_len, digest.iov_base, /* md_len= */ NULL))
                         return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Failed to calculate HMAC of data to measure.");
-        } else if (sym_EVP_Digest(data->iov_base, data->iov_len, digest.iov_base, NULL, implementation, NULL) != 1)
+        } else if (sym_EVP_Digest(data->iov_base, data->iov_len, digest.iov_base, /* size= */ NULL, implementation, /* impl= */ NULL) != 1)
                 return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE), "Failed to hash data to measure.");
 
         _cleanup_(tpm2_handle_freep) Tpm2Handle *nv_handle = NULL;
@@ -9403,20 +10181,10 @@ static int tpm2_context_can_nvindex(Tpm2Context *c) {
 
         assert(c);
 
-        if (!streq_ptr(c->tcti_driver, "device")) {
-                log_debug("Not checking udev database, because not using 'device' TCTI.");
-                return 1;
-        }
-
-        if (!c->tcti_param) {
-                log_debug("No device specified, not checking udev database.");
-                return 1;
-        }
-
         _cleanup_(sd_device_unrefp) sd_device *d = NULL;
-        r = sd_device_new_from_devname(&d, c->tcti_param);
-        if (r < 0)
-                return log_debug_errno(r, "Failed to acquire udev entry for device '%s': %m", c->tcti_param);
+        r = tpm2_context_get_device(c, &d);
+        if (r <= 0)
+                return r < 0 ? r : 1;
 
         r = device_get_property_bool(d, "TPM2_BROKEN_NVPCR");
         if (r == -ENOENT) {
@@ -9628,7 +10396,7 @@ int tpm2_nvpcr_initialize(
         /* Open + lock the log file *before* we check for the *.auth flag file. */
         _cleanup_close_ int log_fd = tpm2_userspace_log_open();
 
-        _cleanup_close_ int dfd = open_mkdir("/run/systemd/nvpcr", O_CLOEXEC, 0755);
+        _cleanup_close_ int dfd = open_mkdir("/run/systemd/nvpcr", /* flags= */ 0, 0755);
         if (dfd < 0)
                 return log_debug_errno(dfd, "Failed to open directory '/run/systemd/nvpcr': %m");
 
@@ -10041,7 +10809,7 @@ int tpm2_pcr_prediction_to_json(
         }
 
         if (!aj) {
-                r = sd_json_variant_new_array(&aj, NULL, 0);
+                r = sd_json_variant_new_array(&aj, /* array= */ NULL, 0);
                 if (r < 0)
                         return r;
         }
@@ -10067,27 +10835,28 @@ int tpm2_pcr_prediction_from_json(
 
         sd_json_variant *pcr;
         JSON_VARIANT_ARRAY_FOREACH(pcr, aj) {
-                sd_json_variant *nr, *values;
+                struct {
+                        unsigned nr;
+                        sd_json_variant *values;
+                } e = {};
 
-                nr = sd_json_variant_by_key(pcr, "pcr");
-                if (!nr)
-                        return log_error_errno(SYNTHETIC_ERRNO(EBADMSG), "PCR array entry lacks PCR index field");
+                static const sd_json_dispatch_field dispatch_table[] = {
+                        { "pcr",    SD_JSON_VARIANT_UNSIGNED,      sd_json_dispatch_uint,          voffsetof(e, nr),     SD_JSON_MANDATORY },
+                        { "values", SD_JSON_VARIANT_ARRAY,         sd_json_dispatch_variant_noref, voffsetof(e, values), SD_JSON_MANDATORY },
+                        {}
+                };
 
-                if (!sd_json_variant_is_unsigned(nr) ||
-                    sd_json_variant_unsigned(nr) >= TPM2_PCRS_MAX)
+                r = sd_json_dispatch(pcr, dispatch_table, SD_JSON_LOG|SD_JSON_ALLOW_EXTENSIONS, &e);
+                if (r < 0)
+                        return -EBADMSG;
+
+                if (e.nr >= TPM2_PCRS_MAX)
                         return log_error_errno(SYNTHETIC_ERRNO(EBADMSG), "PCR array entry PCR index is not an integer in the range 0…23");
 
-                values = sd_json_variant_by_key(pcr, "values");
-                if (!values)
-                        return log_error_errno(SYNTHETIC_ERRNO(EBADMSG), "PCR array entry lacks values field");
-
-                if (!sd_json_variant_is_array(values))
-                        return log_error_errno(SYNTHETIC_ERRNO(EBADMSG), "PCR array entry values field is not an array");
-
-                prediction->pcrs |= UINT32_C(1) << sd_json_variant_unsigned(nr);
+                prediction->pcrs |= UINT32_C(1) << e.nr;
 
                 sd_json_variant *v;
-                JSON_VARIANT_ARRAY_FOREACH(v, values) {
+                JSON_VARIANT_ARRAY_FOREACH(v, e.values) {
                         _cleanup_free_ void *buffer = NULL;
                         size_t size;
 
@@ -10108,7 +10877,7 @@ int tpm2_pcr_prediction_from_json(
                         memcpy(banks->hash[alg_index].buffer, buffer, size);
                         banks->hash[alg_index].size = size;
 
-                        r = ordered_set_ensure_put(prediction->results + sd_json_variant_unsigned(nr), &tpm2_pcr_prediction_result_hash_ops, banks);
+                        r = ordered_set_ensure_put(prediction->results + e.nr, &tpm2_pcr_prediction_result_hash_ops, banks);
                         if (r == -EEXIST) /* Let's allow duplicates */
                                 continue;
                         if (r < 0)
@@ -10168,17 +10937,20 @@ int tpm2_calculate_policy_super_pcr(
         /* Now deal with the PCRs for which we have variants, i.e. more than one allowed values */
         for (uint32_t pcr = 0; pcr < TPM2_PCRS_MAX; pcr++) {
                 _cleanup_free_ TPM2B_DIGEST *pcr_policy_digest_variants = NULL;
-                size_t n_pcr_policy_digest_variants = 0;
+                size_t n_pcr_policy_digest_variants = 0, n_variants;
                 Tpm2PCRPredictionResult *banks;
 
                 if (!BIT_SET(prediction->pcrs, pcr))
                         continue;
 
-                if (ordered_set_size(prediction->results[pcr]) <= 1) /* We only care for PCRs with 2 or more variants in this loop */
+                n_variants = ordered_set_size(prediction->results[pcr]);
+                if (n_variants <= 1) /* We only care for PCRs with 2 or more variants in this loop */
                         continue;
 
-                if (ordered_set_size(prediction->results[pcr]) > 8)
-                        return log_error_errno(SYNTHETIC_ERRNO(E2BIG), "PCR policies with more than 8 alternatives per PCR are currently not supported.");
+                if (!tpm2_policy_or_branches_supported(n_variants))
+                        return log_error_errno(SYNTHETIC_ERRNO(E2BIG),
+                                               "PCR %" PRIu32 " has %zu predicted values, which needs more than the %u nested PolicyOR levels we support.",
+                                               pcr, n_variants, TPM2_POLICY_OR_MAX_DEPTH);
 
                 ORDERED_SET_FOREACH(banks, prediction->results[pcr]) {
                         /* Start from the super PCR policy from the previous PCR we looked at so far. */
@@ -10209,7 +10981,6 @@ int tpm2_calculate_policy_super_pcr(
                 }
 
                 assert_se(n_pcr_policy_digest_variants >= 2);
-                assert_se(n_pcr_policy_digest_variants <= 8);
 
                 /* Now combine all our variant into one OR policy */
                 r = tpm2_calculate_policy_or(
@@ -10282,8 +11053,13 @@ int tpm2_policy_super_pcr(
                         continue;
 
                 n_branches = ordered_set_size(prediction->results[pcr]);
-                if (n_branches < 1 || n_branches > 8)
-                        return log_error_errno(SYNTHETIC_ERRNO(EBADMSG), "Number of variants per PCR not in range 1…8");
+                if (n_branches < 1)
+                        return log_error_errno(SYNTHETIC_ERRNO(EBADMSG),
+                                               "PCR %" PRIu32 " has no predicted values.", pcr);
+                if (!tpm2_policy_or_branches_supported(n_branches))
+                        return log_error_errno(SYNTHETIC_ERRNO(E2BIG),
+                                               "PCR %" PRIu32 " has %zu predicted values, which needs more than the %u nested PolicyOR levels we support.",
+                                               pcr, n_branches, TPM2_POLICY_OR_MAX_DEPTH);
 
                 if (n_branches == 1) /* Single choice PCRs are already covered by the loop above */
                         continue;
@@ -10374,7 +11150,7 @@ int tpm2_pcrlock_search_file(const char *path, FILE **ret_file, char **ret_path)
         if (!path)
                 path = "pcrlock.json";
 
-        r = search_and_fopen_nulstr(path, ret_file ? "re" : NULL, NULL, search, ret_file, ret_path);
+        r = search_and_fopen_nulstr(path, ret_file ? "re" : NULL, /* root= */ NULL, search, ret_file, ret_path);
         if (r < 0)
                 return log_debug_errno(r, "Failed to find TPM2 pcrlock policy file '%s': %m", path);
 
@@ -10443,7 +11219,7 @@ int tpm2_pcrlock_policy_load(
                         /* flags= */ 0,
                         &v,
                         /* reterr_line= */ NULL,
-                        /* ret_column= */ NULL);
+                        /* reterr_column= */ NULL);
         if (r < 0)
                 return log_error_errno(r, "Failed to parse existing pcrlock policy file '%s': %m", discovered_path);
 
@@ -10480,14 +11256,14 @@ static int pcrlock_policy_load_credential(
                 return r;
 
         if (memchr(decoded.iov_base, 0, decoded.iov_len))
-                return log_error_errno(r, "Credential '%s' contains embedded NUL byte, refusing.", name);
+                return log_error_errno(SYNTHETIC_ERRNO(EBADMSG), "Credential '%s' contains embedded NUL byte, refusing.", name);
 
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL;
         r = sd_json_parse(decoded.iov_base,
                        /* flags= */ 0,
                        &v,
                        /* reterr_line= */ NULL,
-                       /* ret_column= */ NULL);
+                       /* reterr_column= */ NULL);
         if (r < 0)
                 return log_error_errno(r, "Failed to parse pcrlock policy: %m");
 
@@ -10519,14 +11295,14 @@ int tpm2_pcrlock_policy_from_credentials(
         if (r < 0)
                 return log_error_errno(r, "Failed to get encrypted system credentials directory: %m");
 
-        dfd = open(dp, O_CLOEXEC|O_DIRECTORY);
+        dfd = xopenat(AT_FDCWD, dp, O_DIRECTORY);
         if (dfd < 0) {
-                if (errno == ENOENT) {
+                if (dfd == -ENOENT) {
                         log_debug("No encrypted system credentials passed.");
                         return 0;
                 }
 
-                return log_error_errno(errno, "Failed to open system credentials directory.");
+                return log_error_errno(dfd, "Failed to open system credentials directory.");
         }
 
         _cleanup_free_ DirectoryEntries *de = NULL;
@@ -10744,13 +11520,13 @@ int tpm2_tpmt_signature_to_pem(const TPMT_SIGNATURE *signature, char **ret) {
                 label = "ECDSA SIGNATURE";
                 _cleanup_(BN_freep) BIGNUM *bn_r = sym_BN_bin2bn(
                                 signature->signature.ecdsa.signatureR.buffer,
-                                signature->signature.ecdsa.signatureR.size, NULL);
+                                signature->signature.ecdsa.signatureR.size, /* ret= */ NULL);
                 if (!bn_r)
                         return log_openssl_errors(LOG_DEBUG, "Failed to convert ECDSA signature r to BIGNUM");
 
                 _cleanup_(BN_freep) BIGNUM *bn_s = sym_BN_bin2bn(
                                 signature->signature.ecdsa.signatureS.buffer,
-                                signature->signature.ecdsa.signatureS.size, NULL);
+                                signature->signature.ecdsa.signatureS.size, /* ret= */ NULL);
                 if (!bn_s)
                         return log_openssl_errors(LOG_DEBUG, "Failed to convert ECDSA signature s to BIGNUM");
 
@@ -10765,7 +11541,7 @@ int tpm2_tpmt_signature_to_pem(const TPMT_SIGNATURE *signature, char **ret) {
 
                 /* We want to allocate our own buffer so we can have a common cleanup path for this
                  * and RSA signatures. */
-                r = sym_i2d_ECDSA_SIG(ecdsaSig, NULL);
+                r = sym_i2d_ECDSA_SIG(ecdsaSig, /* out= */ NULL);
                 if (r <= 0)
                         return log_openssl_errors(LOG_DEBUG, "Failed to determine ECDSA signature size");
                 sig_len = r;
@@ -10794,7 +11570,7 @@ int tpm2_tpmt_signature_to_pem(const TPMT_SIGNATURE *signature, char **ret) {
         if (!f)
                 return -ENOMEM;
 
-        if (sym_PEM_write(f, label, /* header= */ NULL, sig, sig_len) <= 0)
+        if (sym_PEM_write(f, label, /* hdr= */ NULL, sig, sig_len) <= 0)
                 return log_openssl_errors(LOG_DEBUG, "Failed to write signature in PEM format");
 
         return memstream_finalize(&m, ret, /* ret_size= */ NULL);
@@ -10927,6 +11703,8 @@ static const char* tpm2_st_attest_to_string(TPMI_ST_ATTEST attest) {
                 return "ATTEST_SESSION_AUDIT";
         case TPM2_ST_ATTEST_QUOTE:
                 return "ATTEST_QUOTE";
+        case TPM2_ST_ATTEST_CERTIFY:
+                return "ATTEST_CERTIFY";
         default:
                 log_debug("Unknown attestation type 0x%" PRIx16, attest);
                 return NULL;
@@ -11039,6 +11817,12 @@ static int tpm2_tpms_attest_to_json(const TPMS_ATTEST *attest, sd_json_variant *
                                 SD_JSON_BUILD_PAIR_HEX("pcrDigest", attest->attested.quote.pcrDigest.buffer, attest->attested.quote.pcrDigest.size));
                 break;
         }
+        case TPM2_ST_ATTEST_CERTIFY:
+                r = sd_json_buildo(
+                                &av,
+                                SD_JSON_BUILD_PAIR_HEX("name", attest->attested.certify.name.name, attest->attested.certify.name.size),
+                                SD_JSON_BUILD_PAIR_HEX("qualifiedName", attest->attested.certify.qualifiedName.name, attest->attested.certify.qualifiedName.size));
+                break;
         default:
                 return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
                                        "Unknown attestation type id 0x%" PRIx16, attest->type);
@@ -11212,9 +11996,57 @@ static int tpm2_tpmt_asym_scheme_to_json(const TPMT_ASYM_SCHEME *scheme, sd_json
         return 0;
 }
 
+/* Convert the symmetric parameters of an asymmetric object to JSON, in a format compatible with the TCG
+ * TSS2 JSON data format, and which is compatible with the TSS2 implementation. Signing keys carry no
+ * symmetric algorithm, storage keys (such as the SRK) carry AES in CFB mode. The TSS2 JSON format spells
+ * algorithm names in upper case (though it parses them case-insensitively), our string tables in lower
+ * case, hence convert. */
+static int tpm2_tpmt_sym_def_object_to_json(const TPMT_SYM_DEF_OBJECT *symmetric, sd_json_variant **ret) {
+        int r;
+
+        assert(symmetric);
+        assert(ret);
+
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL;
+
+        if (symmetric->algorithm == TPM2_ALG_NULL) {
+                r = sd_json_buildo(&v, SD_JSON_BUILD_PAIR_STRING("algorithm", "NULL"));
+                if (r < 0)
+                        return r;
+
+                *ret = TAKE_PTR(v);
+                return 0;
+        }
+
+        const char *a = tpm2_sym_alg_to_string(symmetric->algorithm);
+        if (!a)
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "Unsupported object symmetric algorithm 0x%" PRIx16, symmetric->algorithm);
+
+        const char *m = tpm2_sym_mode_to_string(symmetric->mode.sym);
+        if (!m)
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "Unsupported object symmetric mode 0x%" PRIx16, symmetric->mode.sym);
+
+        _cleanup_free_ char *alg = strdup(a), *mode = strdup(m);
+        if (!alg || !mode)
+                return log_oom_debug();
+
+        r = sd_json_buildo(
+                        &v,
+                        SD_JSON_BUILD_PAIR_STRING("algorithm", ascii_strupper(alg)),
+                        SD_JSON_BUILD_PAIR_UNSIGNED("keyBits", symmetric->keyBits.sym),
+                        SD_JSON_BUILD_PAIR_STRING("mode", ascii_strupper(mode)));
+        if (r < 0)
+                return r;
+
+        *ret = TAKE_PTR(v);
+        return 0;
+}
+
 /* Convert a TPM public key to JSON, in a format compatible with the TCG TSS2 JSON data format, and which
- * is compatible with the TSS2 implementation. This only supports restricted asymmetric signing keys with
- * the signing scheme RSASSA, RSAPSS or ECDSA.
+ * is compatible with the TSS2 implementation. This only supports asymmetric keys with the signing scheme
+ * RSASSA, RSAPSS, ECDSA or no scheme at all, i.e. restricted signing keys and storage keys.
  *
  * See https://trustedcomputinggroup.org/wp-content/uploads/TSS_JSON_Policy_v0p7_r08_pub.pdf */
 int tpm2_tpmt_public_to_json(const TPMT_PUBLIC *public, sd_json_variant **ret) {
@@ -11227,13 +12059,10 @@ int tpm2_tpmt_public_to_json(const TPMT_PUBLIC *public, sd_json_variant **ret) {
                 return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
                                        "Unsupported object type 0x%" PRIx16, public->type);
 
-        /* We're currently only serializing restricted signing keys which never have a symmetric algorithm,
-         * so to avoid implementing the JSON encoding for this, just reject anything with a symmetric
-         * algorithm. */
-        if (public->parameters.asymDetail.symmetric.algorithm != TPM2_ALG_NULL)
-                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
-                                       "Unsupported object symmetric algorithm 0x%" PRIx16,
-                                       public->parameters.asymDetail.symmetric.algorithm);
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *symv = NULL;
+        r = tpm2_tpmt_sym_def_object_to_json(&public->parameters.asymDetail.symmetric, &symv);
+        if (r < 0)
+                return r;
 
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *sv = NULL;
         r = tpm2_tpmt_asym_scheme_to_json(&public->parameters.asymDetail.scheme, &sv);
@@ -11246,8 +12075,7 @@ int tpm2_tpmt_public_to_json(const TPMT_PUBLIC *public, sd_json_variant **ret) {
         case TPM2_ALG_RSA:
                 r = sd_json_buildo(
                                 &pv,
-                                SD_JSON_BUILD_PAIR_OBJECT("symmetric",
-                                                          SD_JSON_BUILD_PAIR_STRING("algorithm", "NULL")),
+                                SD_JSON_BUILD_PAIR_VARIANT("symmetric", symv),
                                 SD_JSON_BUILD_PAIR_VARIANT("scheme", sv),
                                 SD_JSON_BUILD_PAIR_UNSIGNED("keyBits", public->parameters.rsaDetail.keyBits),
                                 SD_JSON_BUILD_PAIR_UNSIGNED("exponent", public->parameters.rsaDetail.exponent));
@@ -11262,8 +12090,7 @@ int tpm2_tpmt_public_to_json(const TPMT_PUBLIC *public, sd_json_variant **ret) {
 
                 r = sd_json_buildo(
                                 &pv,
-                                SD_JSON_BUILD_PAIR_OBJECT("symmetric",
-                                                          SD_JSON_BUILD_PAIR_STRING("algorithm", "NULL")),
+                                SD_JSON_BUILD_PAIR_VARIANT("symmetric", symv),
                                 SD_JSON_BUILD_PAIR_VARIANT("scheme", sv),
                                 SD_JSON_BUILD_PAIR_STRING("curveID", tpm2_ecc_curve_to_string(public->parameters.eccDetail.curveID)),
                                 SD_JSON_BUILD_PAIR_OBJECT("kdf",
@@ -11569,7 +12396,7 @@ int tpm2_nv_certify(
                         audit_session ? audit_session->esys_handle : ESYS_TR_NONE,
                         qualifying_data,
                         &SIG_SCHEME_TEMPLATE_NULL,
-                        nv_public->dataSize, 0,
+                        nv_public->dataSize, /* offset= */ 0,
                         &certify_info,
                         ret_signature ? &signature : NULL);
         if (rc == TPM2_RC_EXCLUSIVE)
@@ -11578,6 +12405,82 @@ int tpm2_nv_certify(
         if (rc != TSS2_RC_SUCCESS)
                 return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
                                        "Failed to obtain TPM attestation for NV index: %s", sym_Tss2_RC_Decode(rc));
+
+        if (ret_certify_info) {
+                _cleanup_free_ TPMS_ATTEST *certify_info_decoded = new0(TPMS_ATTEST, 1);
+                if (!certify_info_decoded)
+                        return log_oom_debug();
+                r = tpm2_unmarshal_attestation(certify_info->attestationData, certify_info->size, certify_info_decoded);
+                if (r < 0)
+                        return r;
+
+                *ret_certify_info = TAKE_PTR(certify_info_decoded);
+        }
+        if (ret_signature)
+                *ret_signature = TAKE_PTR(signature);
+
+        return 0;
+}
+
+int tpm2_certify(
+                Tpm2Context *c,
+                const Tpm2Handle *object_session,
+                const Tpm2Handle *sign_session,
+                const Tpm2Handle *audit_session,
+                const Tpm2Handle *object,
+                const Tpm2Handle *sign_key,
+                const TPM2B_DATA *qualifying_data,
+                TPMS_ATTEST **ret_certify_info,
+                TPMT_SIGNATURE **ret_signature) {
+
+        TSS2_RC rc;
+        int r;
+
+        assert(c);
+        assert(object);
+
+        /* Certifies that the object is loaded into the TPM, by signing its name with the specified signing
+         * key, via TPM2_Certify. This proves to a verifier of the signature that the object (typically a
+         * storage key such as the SRK) resides in the same TPM as the signing key (typically an attestation
+         * key). Without a signing key the TPM returns the attestation unsigned, which is still useful inside
+         * an audit session. */
+
+        log_debug("Fetching TPM attestation for object.");
+
+        if (audit_session && !tpm2_is_audit_session(c, audit_session))
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "Supplied session handle is not an audit session.");
+
+        _cleanup_(Esys_Freep) TPM2B_ATTEST *certify_info = NULL;
+        _cleanup_(Esys_Freep) TPMT_SIGNATURE *signature = NULL;
+        rc = sym_Esys_Certify(
+                        c->esys_context,
+                        object->esys_handle,
+                        sign_key ? sign_key->esys_handle : ESYS_TR_RH_NULL,
+                        object_session ? object_session->esys_handle : ESYS_TR_PASSWORD,
+                        sign_session ? sign_session->esys_handle : ESYS_TR_PASSWORD,
+                        audit_session ? audit_session->esys_handle : ESYS_TR_NONE,
+                        qualifying_data,
+                        &SIG_SCHEME_TEMPLATE_NULL,
+                        &certify_info,
+                        ret_signature ? &signature : NULL);
+        if (rc == TPM2_RC_EXCLUSIVE)
+                return log_debug_errno(SYNTHETIC_ERRNO(EBUSY),
+                                       "Failed to obtain TPM attestation for object: audit session required exclusivity");
+        /* The object is authorized in the ADMIN role, for which a password session is only acceptable if
+         * adminWithPolicy is clear, and the password has to match the object's auth value (the TPM reports
+         * a mismatch as TPM2_RC_BAD_AUTH or TPM2_RC_AUTH_FAIL, depending on whether noDA is set). Report
+         * all of these as -EACCES, so that callers can skip the certification of an object they cannot
+         * authorize rather than fail altogether. A failed command does not touch the audit session. */
+        if (IN_SET(rc,
+                   TPM2_RC_AUTH_TYPE,
+                   TPM2_RC_BAD_AUTH|TPM2_RC_S|TPM2_RC_1,
+                   TPM2_RC_AUTH_FAIL|TPM2_RC_S|TPM2_RC_1))
+                return log_debug_errno(SYNTHETIC_ERRNO(EACCES),
+                                       "Failed to obtain TPM attestation for object: cannot authorize object: %s", sym_Tss2_RC_Decode(rc));
+        if (rc != TSS2_RC_SUCCESS)
+                return log_debug_errno(SYNTHETIC_ERRNO(ENOTRECOVERABLE),
+                                       "Failed to obtain TPM attestation for object: %s", sym_Tss2_RC_Decode(rc));
 
         if (ret_certify_info) {
                 _cleanup_free_ TPMS_ATTEST *certify_info_decoded = new0(TPMS_ATTEST, 1);
@@ -11666,7 +12569,7 @@ int tpm2_argon2id_derive_split(
         assert(ret_b64_pin);
 
         r = kdf_argon2id_derive(
-                        &IOVEC_MAKE(pin, strlen(pin)),
+                        &IOVEC_MAKE_STRING(pin),
                         salt,
                         argon2id_params,
                         /* derive_size= */ 64, &derived);
@@ -11677,10 +12580,8 @@ int tpm2_argon2id_derive_split(
 
         const uint8_t *derived_bytes = derived.iov_base;
 
-        ret_key1->iov_base = memdup(derived_bytes, 32);
-        if (!ret_key1->iov_base)
+        if (!iovec_memdup(&IOVEC_MAKE(derived_bytes, 32), ret_key1))
                 return log_oom();
-        ret_key1->iov_len = 32;
 
         ssize_t n = base64mem(derived_bytes + 32, 32, ret_b64_pin);
         if (n < 0)
@@ -11741,7 +12642,7 @@ int tpm2_make_pcr_json_array(uint32_t pcr_mask, sd_json_variant **ret) {
         }
 
         if (!a)
-                return sd_json_variant_new_array(ret, NULL, 0);
+                return sd_json_variant_new_array(ret, /* array= */ NULL, 0);
 
         *ret = TAKE_PTR(a);
         return 0;
@@ -11813,6 +12714,112 @@ static int tpm2_make_shard_array(
         return 0;
 }
 
+/* A TPM2+FIDO2 enrollment seals a random secret S in the TPM2, like any other TPM2 enrollment, but doesn't
+ * use it as the LUKS2 passphrase. Instead, the salt for the FIDO2 hmac-secret is derived from S, and the
+ * passphrase is the hmac-secret the token returns for it:
+ *
+ *     salt = HMAC-SHA256(S, "io.systemd.cryptsetup.tpm2-fido2.salt" NUL)
+ *
+ * The salt is only known on a system whose PCR state satisfies the policy, so tampering with the boot chain
+ * cannot reveal the token's answer for it.
+ *
+ * The public key of the FIDO2 credential is stored in the clear in the LUKS2 token, so that the token can
+ * be verified before it gets to see the salt. A tag binds the public key to the enrollment, so that nobody
+ * who doesn't know S can replace it with a key of their own:
+ *
+ *     tag = HMAC-SHA256(S, "io.systemd.cryptsetup.tpm2-fido2.public-key" NUL algorithm NUL public-key)
+ *
+ * The public key is not simply sealed in the TPM2 next to S: a sealed object doesn't prove who created it,
+ * as anybody can seal data under the SRK for a known policy, and the policy is stored in the LUKS2 token.
+ * With a sharded secret (signed PCR policy plus pcrlock), a shard holding the key could then be replaced
+ * while the shard holding the salt stays intact. The salt and the tag instead depend on all of S, so
+ * replacing any shard changes both. */
+
+int tpm2_fido2_derive_salt(const struct iovec *secret, struct iovec *ret) {
+        static const char label[] = "io.systemd.cryptsetup.tpm2-fido2.salt";
+        _cleanup_(iovec_done_erase) struct iovec salt = {};
+
+        assert(iovec_is_set(secret));
+        assert(ret);
+
+        salt.iov_base = malloc(SHA256_DIGEST_SIZE);
+        if (!salt.iov_base)
+                return -ENOMEM;
+        salt.iov_len = SHA256_DIGEST_SIZE;
+
+        hmac_sha256(secret->iov_base, secret->iov_len, label, sizeof(label), salt.iov_base);
+
+        *ret = TAKE_STRUCT(salt);
+        return 0;
+}
+
+int tpm2_fido2_calculate_public_key_tag(
+                const struct iovec *secret,
+                const char *public_key_algorithm,
+                const struct iovec *public_key,
+                struct iovec *ret) {
+
+        static const char label[] = "io.systemd.cryptsetup.tpm2-fido2.public-key";
+        _cleanup_free_ void *input = NULL;
+        _cleanup_(iovec_done) struct iovec tag = {};
+        size_t alg_size;
+
+        assert(iovec_is_set(secret));
+        assert(public_key_algorithm);
+        assert(iovec_is_set(public_key));
+        assert(ret);
+
+        /* label NUL algorithm NUL public-key: the NUL bytes make the encoding unambiguous. */
+        alg_size = strlen(public_key_algorithm) + 1;
+        input = malloc(sizeof(label) + alg_size + public_key->iov_len);
+        if (!input)
+                return -ENOMEM;
+
+        memcpy(mempcpy(mempcpy(input, label, sizeof(label)), public_key_algorithm, alg_size),
+               public_key->iov_base, public_key->iov_len);
+
+        tag.iov_base = malloc(SHA256_DIGEST_SIZE);
+        if (!tag.iov_base)
+                return -ENOMEM;
+        tag.iov_len = SHA256_DIGEST_SIZE;
+
+        hmac_sha256(secret->iov_base, secret->iov_len,
+                    input, sizeof(label) + alg_size + public_key->iov_len,
+                    tag.iov_base);
+
+        *ret = TAKE_STRUCT(tag);
+        return 0;
+}
+
+int tpm2_fido2_verify_public_key_tag(
+                const struct iovec *secret,
+                const char *public_key_algorithm,
+                const struct iovec *public_key,
+                const struct iovec *tag) {
+
+        _cleanup_(iovec_done) struct iovec expected = {};
+        int r;
+
+        assert(secret);
+
+        /* The secret was unsealed from a blob in the LUKS2 header, and anybody can seal any data (also
+         * empty data) under the SRK for a known policy. Hence check it before using it. */
+        if (!iovec_is_set(secret))
+                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "Unsealed TPM2 secret is empty.");
+
+        if (!public_key_algorithm || !iovec_is_set(public_key) || !iovec_is_set(tag))
+                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "FIDO2 public key or its tag missing.");
+
+        r = tpm2_fido2_calculate_public_key_tag(secret, public_key_algorithm, public_key, &expected);
+        if (r < 0)
+                return r;
+
+        if (!iovec_equal(&expected, tag))
+                return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG), "FIDO2 public key does not match the sealed secret.");
+
+        return 0;
+}
+
 int tpm2_make_luks2_json(
                 int keyslot,
                 uint32_t hash_pcr_mask,
@@ -11830,6 +12837,11 @@ int tpm2_make_luks2_json(
                 const struct iovec *pcrlock_nv,
                 TPM2Flags flags,
                 const Argon2IdParameters *argon2id_params,
+                const struct iovec *fido2_cid,
+                const struct iovec *fido2_public_key,
+                const char *fido2_public_key_algorithm,
+                const struct iovec *fido2_public_key_tag,
+                Fido2EnrollFlags fido2_flags,
                 sd_json_variant **ret) {
 
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL, *hmj = NULL, *pkmj = NULL;
@@ -11840,6 +12852,9 @@ int tpm2_make_luks2_json(
         assert(!pubkey_policy_ref || iovec_is_set(pubkey));
         assert(n_blobs >= 1);
         assert(n_policy_hash >= 1);
+        assert(!FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2) ||
+               (iovec_is_set(fido2_cid) && iovec_is_set(fido2_public_key) &&
+                fido2_public_key_algorithm && iovec_is_set(fido2_public_key_tag)));
 
         POINTER_MAY_BE_NULL(argon2id_params);
 
@@ -11886,6 +12901,7 @@ int tpm2_make_luks2_json(
                         SD_JSON_BUILD_PAIR_VARIANT("tpm2-policy-hash", phj),
                         SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_PIN), "tpm2-pin", SD_JSON_BUILD_BOOLEAN(true)),
                         SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_PCRLOCK), "tpm2_pcrlock", SD_JSON_BUILD_BOOLEAN(true)),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "tpm2_fido2", SD_JSON_BUILD_BOOLEAN(true)),
                         SD_JSON_BUILD_PAIR_CONDITION(pubkey_pcr_mask != 0, "tpm2_pubkey_pcrs", SD_JSON_BUILD_VARIANT(pkmj)),
                         SD_JSON_BUILD_PAIR_CONDITION(iovec_is_set(pubkey), "tpm2_pubkey", JSON_BUILD_IOVEC_BASE64(pubkey)),
                         SD_JSON_BUILD_PAIR_CONDITION(pubkey_policy_ref != NULL, "tpm2_pubkey_ref", SD_JSON_BUILD_STRING(pubkey_policy_ref)),
@@ -11894,7 +12910,15 @@ int tpm2_make_luks2_json(
                         SD_JSON_BUILD_PAIR_CONDITION(iovec_is_set(pcrlock_nv), "tpm2_pcrlock_nv", JSON_BUILD_IOVEC_BASE64(pcrlock_nv)),
                         SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_ARGON2ID), "tpm2_argon2id_memcost", SD_JSON_BUILD_UNSIGNED(argon2id_params_safe.memcost_bytes)),
                         SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_ARGON2ID), "tpm2_argon2id_iterations", SD_JSON_BUILD_UNSIGNED(argon2id_params_safe.iterations)),
-                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_ARGON2ID), "tpm2_argon2id_lanes", SD_JSON_BUILD_UNSIGNED(argon2id_params_safe.lanes)));
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_ARGON2ID), "tpm2_argon2id_lanes", SD_JSON_BUILD_UNSIGNED(argon2id_params_safe.lanes)),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2-credential", JSON_BUILD_IOVEC_BASE64(fido2_cid)),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2-rp", JSON_BUILD_CONST_STRING("io.systemd.cryptsetup")),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2_pubkey", JSON_BUILD_IOVEC_BASE64(fido2_public_key)),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2_pubkey_alg", SD_JSON_BUILD_STRING(fido2_public_key_algorithm)),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2_pubkey_tag", JSON_BUILD_IOVEC_BASE64(fido2_public_key_tag)),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2-clientPin-required", SD_JSON_BUILD_BOOLEAN(FLAGS_SET(fido2_flags, FIDO2ENROLL_PIN))),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2-up-required", SD_JSON_BUILD_BOOLEAN(FLAGS_SET(fido2_flags, FIDO2ENROLL_UP))),
+                        SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, TPM2_FLAGS_USE_FIDO2), "fido2-uv-required", SD_JSON_BUILD_BOOLEAN(FLAGS_SET(fido2_flags, FIDO2ENROLL_UV))));
         if (r < 0)
                 return r;
 
@@ -11961,6 +12985,129 @@ static int tpm2_parse_shard_array(
         return 0;
 }
 
+typedef struct Tpm2Luks2Token {
+        uint32_t hash_pcr_mask;
+        uint16_t pcr_bank;
+        uint16_t primary_alg;
+        struct iovec_wrapper blobs;
+        struct iovec_wrapper policy_hash;
+        bool pin;
+        bool pcrlock;
+        bool fido2;
+        struct iovec salt;
+        uint32_t pubkey_pcr_mask;
+        struct iovec pubkey;
+        char *pubkey_ref;
+        struct iovec srk;
+        struct iovec pcrlock_nv;
+        Argon2IdParameters argon2id;
+        struct iovec fido2_cid;
+        char *fido2_rp;
+        struct iovec fido2_pubkey;
+        char *fido2_pubkey_alg;
+        struct iovec fido2_pubkey_tag;
+        bool fido2_pin_required;
+        bool fido2_up_required;
+        bool fido2_uv_required;
+} Tpm2Luks2Token;
+
+static void tpm2_luks2_token_done(Tpm2Luks2Token *t) {
+        assert(t);
+
+        iovw_done_free(&t->blobs);
+        iovw_done_free(&t->policy_hash);
+        iovec_done(&t->salt);
+        iovec_done(&t->pubkey);
+        t->pubkey_ref = mfree(t->pubkey_ref);
+        iovec_done(&t->srk);
+        iovec_done(&t->pcrlock_nv);
+        iovec_done(&t->fido2_cid);
+        t->fido2_rp = mfree(t->fido2_rp);
+        iovec_done(&t->fido2_pubkey);
+        t->fido2_pubkey_alg = mfree(t->fido2_pubkey_alg);
+        iovec_done(&t->fido2_pubkey_tag);
+}
+
+static int dispatch_tpm2_pcr_mask(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        uint32_t *mask = ASSERT_PTR(userdata);
+
+        return tpm2_parse_pcr_json_array(variant, mask);
+}
+
+static int dispatch_tpm2_pcr_bank(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        uint16_t *bank = ASSERT_PTR(userdata);
+        int r;
+
+        r = tpm2_hash_alg_from_string(sd_json_variant_string(variant));
+        if (r < 0)
+                return json_log(variant, flags, r, "TPM2 PCR bank invalid or not supported: %s", sd_json_variant_string(variant));
+
+        *bank = r;
+        return 0;
+}
+
+static int dispatch_tpm2_primary_alg(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        uint16_t *alg = ASSERT_PTR(userdata);
+        int r;
+
+        r = tpm2_asym_alg_from_string(sd_json_variant_string(variant));
+        if (r < 0)
+                return json_log(variant, flags, r, "TPM2 asymmetric algorithm invalid or not supported: %s", sd_json_variant_string(variant));
+
+        *alg = r;
+        return 0;
+}
+
+static int dispatch_tpm2_blob(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        struct iovec_wrapper *iovw = ASSERT_PTR(userdata);
+
+        return tpm2_parse_shard_array(variant, name, json_variant_unbase64_iovec, &iovw->iovec, &iovw->count);
+}
+
+static int dispatch_tpm2_policy_hash(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        struct iovec_wrapper *iovw = ASSERT_PTR(userdata);
+
+        return tpm2_parse_shard_array(variant, name, json_variant_unhex_iovec, &iovw->iovec, &iovw->count);
+}
+
+static int dispatch_tpm2_argon2id_memcost(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        uint64_t *memcost = ASSERT_PTR(userdata), u;
+        int r;
+
+        /* Return -EUCLEAN on bogus values, so that callers can skip over the token gracefully */
+
+        if (sd_json_variant_is_null(variant))
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EUCLEAN), "%s must not be null.", name);
+
+        r = sd_json_dispatch_uint64(name, variant, flags, &u);
+        if (r < 0)
+                return r;
+        if (u == 0)
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EUCLEAN), "%s must be non-zero.", name);
+
+        *memcost = u;
+        return 0;
+}
+
+static int dispatch_tpm2_argon2id_uint32(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        uint32_t *value = ASSERT_PTR(userdata), u;
+        int r;
+
+        /* Return -EUCLEAN on bogus values, so that callers can skip over the token gracefully */
+
+        if (sd_json_variant_is_null(variant))
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EUCLEAN), "%s must not be null.", name);
+
+        r = sd_json_dispatch_uint32(name, variant, flags, &u);
+        if (r < 0)
+                return r;
+        if (u == 0)
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EUCLEAN), "%s value out of range.", name);
+
+        *value = u;
+        return 0;
+}
+
 int tpm2_parse_luks2_json(
                 sd_json_variant *v,
                 int *ret_keyslot,
@@ -11978,236 +13125,148 @@ int tpm2_parse_luks2_json(
                 struct iovec *ret_srk,
                 struct iovec *ret_pcrlock_nv,
                 TPM2Flags *ret_flags,
-                Argon2IdParameters *ret_argon2id_params) {
+                Argon2IdParameters *ret_argon2id_params,
+                struct iovec *ret_fido2_cid,
+                char **ret_fido2_rp_id,
+                struct iovec *ret_fido2_public_key,
+                char **ret_fido2_public_key_algorithm,
+                struct iovec *ret_fido2_public_key_tag,
+                Fido2EnrollFlags *ret_fido2_flags) {
 
-        _cleanup_(iovec_done) struct iovec pubkey = {}, salt = {}, srk = {}, pcrlock_nv = {};
-        _cleanup_free_ char *pubkey_ref = NULL;
-        uint32_t hash_pcr_mask = 0, pubkey_pcr_mask = 0;
-        uint16_t primary_alg = 0;
-        uint16_t pcr_bank = UINT16_MAX; /* default: pick automatically */
-        int r, keyslot = -1;
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "tpm2-pcrs",                SD_JSON_VARIANT_ARRAY,         dispatch_tpm2_pcr_mask,         offsetof(Tpm2Luks2Token, hash_pcr_mask),          SD_JSON_MANDATORY },
+                { "tpm2-pcr-bank",            SD_JSON_VARIANT_STRING,        dispatch_tpm2_pcr_bank,         offsetof(Tpm2Luks2Token, pcr_bank),               0                 },
+                { "tpm2-primary-alg",         SD_JSON_VARIANT_STRING,        dispatch_tpm2_primary_alg,      offsetof(Tpm2Luks2Token, primary_alg),            0                 },
+                { "tpm2-blob",                _SD_JSON_VARIANT_TYPE_INVALID, dispatch_tpm2_blob,             offsetof(Tpm2Luks2Token, blobs),                  SD_JSON_MANDATORY },
+                { "tpm2-policy-hash",         _SD_JSON_VARIANT_TYPE_INVALID, dispatch_tpm2_policy_hash,      offsetof(Tpm2Luks2Token, policy_hash),            SD_JSON_MANDATORY },
+                { "tpm2-pin",                 SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_stdbool,       offsetof(Tpm2Luks2Token, pin),                    0                 },
+                { "tpm2_pcrlock",             SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_stdbool,       offsetof(Tpm2Luks2Token, pcrlock),                0                 },
+                { "tpm2_fido2",               SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_stdbool,       offsetof(Tpm2Luks2Token, fido2),                  0                 },
+                { "tpm2_salt",                SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, salt),                   0                 },
+                { "tpm2_pubkey_pcrs",         SD_JSON_VARIANT_ARRAY,         dispatch_tpm2_pcr_mask,         offsetof(Tpm2Luks2Token, pubkey_pcr_mask),        0                 },
+                { "tpm2_pubkey",              SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, pubkey),                 0                 },
+                { "tpm2_pubkey_ref",          SD_JSON_VARIANT_STRING,        sd_json_dispatch_string,        offsetof(Tpm2Luks2Token, pubkey_ref),             0                 },
+                { "tpm2_srk",                 SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, srk),                    0                 },
+                { "tpm2_pcrlock_nv",          SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, pcrlock_nv),             0                 },
+                { "tpm2_argon2id_memcost",    _SD_JSON_VARIANT_TYPE_INVALID, dispatch_tpm2_argon2id_memcost, offsetof(Tpm2Luks2Token, argon2id.memcost_bytes), 0                 },
+                { "tpm2_argon2id_iterations", _SD_JSON_VARIANT_TYPE_INVALID, dispatch_tpm2_argon2id_uint32,  offsetof(Tpm2Luks2Token, argon2id.iterations),    0                 },
+                { "tpm2_argon2id_lanes",      _SD_JSON_VARIANT_TYPE_INVALID, dispatch_tpm2_argon2id_uint32,  offsetof(Tpm2Luks2Token, argon2id.lanes),         0                 },
+                { "fido2-credential",         SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, fido2_cid),              0                 },
+                { "fido2-rp",                 SD_JSON_VARIANT_STRING,        sd_json_dispatch_string,        offsetof(Tpm2Luks2Token, fido2_rp),               0                 },
+                { "fido2_pubkey",             SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, fido2_pubkey),           0                 },
+                { "fido2_pubkey_alg",         SD_JSON_VARIANT_STRING,        sd_json_dispatch_string,        offsetof(Tpm2Luks2Token, fido2_pubkey_alg),       0                 },
+                { "fido2_pubkey_tag",         SD_JSON_VARIANT_STRING,        json_dispatch_unbase64_iovec,   offsetof(Tpm2Luks2Token, fido2_pubkey_tag),       0                 },
+                { "fido2-clientPin-required", SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_stdbool,       offsetof(Tpm2Luks2Token, fido2_pin_required),     0                 },
+                { "fido2-up-required",        SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_stdbool,       offsetof(Tpm2Luks2Token, fido2_up_required),      0                 },
+                { "fido2-uv-required",        SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_stdbool,       offsetof(Tpm2Luks2Token, fido2_uv_required),      0                 },
+                {},
+        };
+
+        _cleanup_(tpm2_luks2_token_done) Tpm2Luks2Token t = {
+                /* The bank field is optional, since it was added in systemd 250 only. Before the bank was
+                 * hardcoded to SHA256. The primary key algorithm field is optional too, since it was also
+                 * added in systemd 250 only. Before the algorithm was hardcoded to ECC. */
+                .pcr_bank = UINT16_MAX, /* default: pick automatically */
+        };
         TPM2Flags flags = 0;
-        sd_json_variant *w;
+        Fido2EnrollFlags fido2_flags = 0;
+        int r, keyslot = -1;
 
         assert(v);
 
+        /* Any error other than -ENOMEM means that this token's data is not usable, e.g., a field is missing or
+         * it uses a value only a newer version knows. Callers iterating over tokens should skip the token
+         * then, since another one might still work. */
+
         if (ret_keyslot) {
                 keyslot = cryptsetup_get_keyslot_from_token(v);
-                if (keyslot < 0) {
-                        /* Return a recognizable error when parsing this field, so that callers can handle parsing
-                         * errors of the keyslots field gracefully, since it's not 'owned' by us, but by the LUKS2
-                         * spec */
-                        log_debug_errno(keyslot, "Failed to extract keyslot index from TPM2 JSON data token, skipping: %m");
-                        return -EUCLEAN;
-                }
+                if (keyslot < 0)
+                        return log_debug_errno(keyslot, "Failed to extract keyslot index from TPM2 JSON data token: %m");
         }
 
-        w = sd_json_variant_by_key(v, "tpm2-pcrs");
-        if (!w)
-                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 token data lacks 'tpm2-pcrs' field.");
-
-        r = tpm2_parse_pcr_json_array(w, &hash_pcr_mask);
-        if (r < 0)
-                return log_debug_errno(r, "Failed to parse TPM2 PCR mask: %m");
-
-        /* The bank field is optional, since it was added in systemd 250 only. Before the bank was hardcoded
-         * to SHA256. */
-        w = sd_json_variant_by_key(v, "tpm2-pcr-bank");
-        if (w) {
-                /* The PCR bank field is optional */
-
-                if (!sd_json_variant_is_string(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 PCR bank is not a string.");
-
-                r = tpm2_hash_alg_from_string(sd_json_variant_string(w));
-                if (r < 0)
-                        return log_debug_errno(r, "TPM2 PCR bank invalid or not supported: %s", sd_json_variant_string(w));
-
-                pcr_bank = r;
-        }
-
-        /* The primary key algorithm field is optional, since it was also added in systemd 250 only. Before
-         * the algorithm was hardcoded to ECC. */
-        w = sd_json_variant_by_key(v, "tpm2-primary-alg");
-        if (w) {
-                /* The primary key algorithm is optional */
-
-                if (!sd_json_variant_is_string(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 primary key algorithm is not a string.");
-
-                r = tpm2_asym_alg_from_string(sd_json_variant_string(w));
-                if (r < 0)
-                        return log_debug_errno(r, "TPM2 asymmetric algorithm invalid or not supported: %s", sd_json_variant_string(w));
-
-                primary_alg = r;
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2-blob");
-        if (!w)
-                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 token data lacks 'tpm2-blob' field.");
-
-        struct iovec *blobs = NULL;
-        size_t n_blobs = 0;
-        CLEANUP_ARRAY(blobs, n_blobs, iovec_array_free);
-
-        r = tpm2_parse_shard_array(w, "tpm2-blob", json_variant_unbase64_iovec, &blobs, &n_blobs);
+        r = sd_json_dispatch(v, dispatch_table, SD_JSON_LOG|SD_JSON_DEBUG|SD_JSON_ALLOW_EXTENSIONS, &t);
         if (r < 0)
                 return r;
 
-        w = sd_json_variant_by_key(v, "tpm2-policy-hash");
-        if (!w)
-                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 token data lacks 'tpm2-policy-hash' field.");
-
-        struct iovec *policy_hash = NULL;
-        size_t n_policy_hash = 0;
-        CLEANUP_ARRAY(policy_hash, n_policy_hash, iovec_array_free);
-
-        r = tpm2_parse_shard_array(w, "tpm2-policy-hash", json_variant_unhex_iovec, &policy_hash, &n_policy_hash);
-        if (r < 0)
-                return r;
-
-        w = sd_json_variant_by_key(v, "tpm2-pin");
-        if (w) {
-                if (!sd_json_variant_is_boolean(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 PIN policy is not a boolean.");
-
-                SET_FLAG(flags, TPM2_FLAGS_USE_PIN, sd_json_variant_boolean(w));
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_pcrlock");
-        if (w) {
-                if (!sd_json_variant_is_boolean(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "TPM2 pclock policy is not a boolean.");
-
-                SET_FLAG(flags, TPM2_FLAGS_USE_PCRLOCK, sd_json_variant_boolean(w));
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_salt");
-        if (w) {
-                r = json_variant_unbase64_iovec(w, &salt);
-                if (r < 0)
-                        return log_debug_errno(r, "Invalid base64 data in 'tpm2_salt' field.");
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_pubkey_pcrs");
-        if (w) {
-                r = tpm2_parse_pcr_json_array(w, &pubkey_pcr_mask);
-                if (r < 0)
-                        return r;
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_pubkey");
-        if (w) {
-                r = json_variant_unbase64_iovec(w, &pubkey);
-                if (r < 0)
-                        return log_debug_errno(r, "Failed to decode PCR public key.");
-        } else if (pubkey_pcr_mask != 0)
+        if (t.pubkey_pcr_mask != 0 && !iovec_is_set(&t.pubkey))
                 return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Public key PCR mask set, but not public key included in JSON data, refusing.");
 
-        w = sd_json_variant_by_key(v, "tpm2_pubkey_ref");
-        if (w) {
-                const char *s = sd_json_variant_string(w);
-                if (!s)
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Public key policy reference is not a string.");
-                if (!iovec_is_set(&pubkey))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Public key policy reference set, but no public key included in JSON data, refusing.");
-                pubkey_ref = strdup(s);
-                if (!pubkey_ref)
-                        return log_oom_debug();
-        }
+        if (t.pubkey_ref && !iovec_is_set(&t.pubkey))
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Public key policy reference set, but no public key included in JSON data, refusing.");
 
-        w = sd_json_variant_by_key(v, "tpm2_srk");
-        if (w) {
-                r = json_variant_unbase64_iovec(w, &srk);
-                if (r < 0)
-                        return log_debug_errno(r, "Invalid base64 data in 'tpm2_srk' field.");
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_pcrlock_nv");
-        if (w) {
-                r = json_variant_unbase64_iovec(w, &pcrlock_nv);
-                if (r < 0)
-                        return log_debug_errno(r, "Invalid base64 data in 'tpm2_pcrlock_nv' field.");
-        }
-
-        Argon2IdParameters ap = {};
-
-        w = sd_json_variant_by_key(v, "tpm2_argon2id_memcost");
-        if (w) {
-                if (!sd_json_variant_is_unsigned(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "tpm2_argon2id_memcost is not an unsigned integer.");
-                ap.memcost_bytes = sd_json_variant_unsigned(w);
-                if (ap.memcost_bytes == 0)
-                        return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN), "tpm2_argon2id_memcost must be non-zero.");
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_argon2id_iterations");
-        if (w) {
-                uint64_t raw_iterations;
-
-                if (!sd_json_variant_is_unsigned(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "tpm2_argon2id_iterations is not an unsigned integer.");
-                raw_iterations = sd_json_variant_unsigned(w);
-                if (raw_iterations == 0 || raw_iterations > UINT32_MAX)
-                        return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN), "tpm2_argon2id_iterations value out of range.");
-                ap.iterations = (uint32_t) raw_iterations;
-        }
-
-        w = sd_json_variant_by_key(v, "tpm2_argon2id_lanes");
-        if (w) {
-                uint64_t raw_lanes;
-
-                if (!sd_json_variant_is_unsigned(w))
-                        return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "tpm2_argon2id_lanes is not an unsigned integer.");
-                raw_lanes = sd_json_variant_unsigned(w);
-                if (raw_lanes == 0 || raw_lanes > UINT32_MAX)
-                        return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN), "tpm2_argon2id_lanes value out of range.");
-                ap.lanes = (uint32_t) raw_lanes;
-        }
-
-        if (ap.memcost_bytes > 0 && ap.iterations > 0 && ap.lanes > 0) {
-                if (!iovec_is_set(&salt))
+        if (t.argon2id.memcost_bytes > 0 && t.argon2id.iterations > 0 && t.argon2id.lanes > 0) {
+                if (!iovec_is_set(&t.salt))
                         return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Argon2id PIN requires salt in LUKS2 token.");
 
-                if (ap.memcost_bytes > physical_memory())
+                if (t.argon2id.memcost_bytes > physical_memory())
                         return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN), "Argon2id memory cost exceeds physical memory.");
 
                 SET_FLAG(flags, TPM2_FLAGS_USE_ARGON2ID, true);
-        } else if (ap.memcost_bytes > 0 || ap.iterations > 0 || ap.lanes > 0)
+        } else if (t.argon2id.memcost_bytes > 0 || t.argon2id.iterations > 0 || t.argon2id.lanes > 0)
                 return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN), "Incomplete Argon2id parameters in LUKS2 token.");
+
+        if (t.fido2 &&
+            (!iovec_is_set(&t.fido2_cid) || !iovec_is_set(&t.fido2_pubkey) ||
+             !t.fido2_pubkey_alg || !iovec_is_set(&t.fido2_pubkey_tag)))
+                return log_debug_errno(SYNTHETIC_ERRNO(EUCLEAN), "Incomplete FIDO2 parameters in TPM2+FIDO2 LUKS2 token.");
+
+        SET_FLAG(flags, TPM2_FLAGS_USE_PIN, t.pin);
+        SET_FLAG(flags, TPM2_FLAGS_USE_PCRLOCK, t.pcrlock);
+        SET_FLAG(flags, TPM2_FLAGS_USE_FIDO2, t.fido2);
+
+        SET_FLAG(fido2_flags, FIDO2ENROLL_PIN, t.fido2_pin_required);
+        SET_FLAG(fido2_flags, FIDO2ENROLL_UP, t.fido2_up_required);
+        SET_FLAG(fido2_flags, FIDO2ENROLL_UV, t.fido2_uv_required);
 
         if (ret_keyslot)
                 *ret_keyslot = keyslot;
         if (ret_hash_pcr_mask)
-                *ret_hash_pcr_mask = hash_pcr_mask;
+                *ret_hash_pcr_mask = t.hash_pcr_mask;
         if (ret_pcr_bank)
-                *ret_pcr_bank = pcr_bank;
+                *ret_pcr_bank = t.pcr_bank;
         if (ret_pubkey)
-                *ret_pubkey = TAKE_STRUCT(pubkey);
+                *ret_pubkey = TAKE_STRUCT(t.pubkey);
         if (ret_pubkey_policy_ref)
-                *ret_pubkey_policy_ref = TAKE_PTR(pubkey_ref);
+                *ret_pubkey_policy_ref = TAKE_PTR(t.pubkey_ref);
         if (ret_pubkey_pcr_mask)
-                *ret_pubkey_pcr_mask = pubkey_pcr_mask;
+                *ret_pubkey_pcr_mask = t.pubkey_pcr_mask;
         if (ret_primary_alg)
-                *ret_primary_alg = primary_alg;
-        if (ret_blobs)
-                *ret_blobs = TAKE_PTR(blobs);
+                *ret_primary_alg = t.primary_alg;
         if (ret_n_blobs)
-                *ret_n_blobs = n_blobs;
-        if (ret_policy_hash)
-                *ret_policy_hash = TAKE_PTR(policy_hash);
+                *ret_n_blobs = t.blobs.count;
+        if (ret_blobs) {
+                *ret_blobs = TAKE_PTR(t.blobs.iovec);
+                t.blobs.count = 0;
+        }
         if (ret_n_policy_hash)
-                *ret_n_policy_hash = n_policy_hash;
+                *ret_n_policy_hash = t.policy_hash.count;
+        if (ret_policy_hash) {
+                *ret_policy_hash = TAKE_PTR(t.policy_hash.iovec);
+                t.policy_hash.count = 0;
+        }
         if (ret_salt)
-                *ret_salt = TAKE_STRUCT(salt);
+                *ret_salt = TAKE_STRUCT(t.salt);
         if (ret_srk)
-                *ret_srk = TAKE_STRUCT(srk);
+                *ret_srk = TAKE_STRUCT(t.srk);
         if (ret_pcrlock_nv)
-                *ret_pcrlock_nv = TAKE_STRUCT(pcrlock_nv);
+                *ret_pcrlock_nv = TAKE_STRUCT(t.pcrlock_nv);
         if (ret_flags)
                 *ret_flags = flags;
         if (ret_argon2id_params)
-                *ret_argon2id_params = ap;
+                *ret_argon2id_params = t.argon2id;
+        if (ret_fido2_cid)
+                *ret_fido2_cid = TAKE_STRUCT(t.fido2_cid);
+        if (ret_fido2_rp_id)
+                *ret_fido2_rp_id = TAKE_PTR(t.fido2_rp);
+        if (ret_fido2_public_key)
+                *ret_fido2_public_key = TAKE_STRUCT(t.fido2_pubkey);
+        if (ret_fido2_public_key_algorithm)
+                *ret_fido2_public_key_algorithm = TAKE_PTR(t.fido2_pubkey_alg);
+        if (ret_fido2_public_key_tag)
+                *ret_fido2_public_key_tag = TAKE_STRUCT(t.fido2_pubkey_tag);
+        if (ret_fido2_flags)
+                *ret_fido2_flags = fido2_flags;
+
         return 0;
 }
 
@@ -12387,11 +13446,11 @@ int verb_has_tpm2_generic(bool quiet) {
                 else
                         printf("%spartial%s\n", ansi_yellow(), ansi_normal());
 
-                print_field(NULL, "firmware", FLAGS_SET(s, TPM2_SUPPORT_FIRMWARE));
-                print_field(NULL, "driver", FLAGS_SET(s, TPM2_SUPPORT_DRIVER));
-                print_field(NULL, "system", FLAGS_SET(s, TPM2_SUPPORT_SYSTEM));
-                print_field(NULL, "subsystem", FLAGS_SET(s, TPM2_SUPPORT_SUBSYSTEM));
-                print_field(NULL, "libraries", FLAGS_SET(s, TPM2_SUPPORT_LIBRARIES));
+                print_field(/* prefix= */ NULL, "firmware", FLAGS_SET(s, TPM2_SUPPORT_FIRMWARE));
+                print_field(/* prefix= */ NULL, "driver", FLAGS_SET(s, TPM2_SUPPORT_DRIVER));
+                print_field(/* prefix= */ NULL, "system", FLAGS_SET(s, TPM2_SUPPORT_SYSTEM));
+                print_field(/* prefix= */ NULL, "subsystem", FLAGS_SET(s, TPM2_SUPPORT_SUBSYSTEM));
+                print_field(/* prefix= */ NULL, "libraries", FLAGS_SET(s, TPM2_SUPPORT_LIBRARIES));
                 print_field("  ", "libtss2-esys.so.0", FLAGS_SET(s, TPM2_SUPPORT_LIBTSS2_ESYS));
                 print_field("  ", "libtss2-rc.so.0", FLAGS_SET(s, TPM2_SUPPORT_LIBTSS2_RC));
                 print_field("  ", "libtss2-mu.so.0", FLAGS_SET(s, TPM2_SUPPORT_LIBTSS2_MU));
@@ -12579,11 +13638,11 @@ int tpm2_load_pcr_signature(const char *path, sd_json_variant **ret) {
                                 return log_oom_debug();
         }
 
-        r = search_and_fopen(path, "re", NULL, (const char**) search, &f, &discovered_path);
+        r = search_and_fopen(path, "re", /* root= */ NULL, (const char**) search, &f, &discovered_path);
         if (r < 0)
                 return log_debug_errno(r, "Failed to find TPM PCR signature file '%s': %m", path);
 
-        r = sd_json_parse_file(f, discovered_path, 0, ret, NULL, NULL);
+        r = sd_json_parse_file(f, discovered_path, /* flags= */ 0, ret, /* reterr_line= */ NULL, /* reterr_column= */ NULL);
         if (r == -ENOMEM)
                 return log_oom_debug();
         if (r < 0) {
@@ -12619,7 +13678,7 @@ int tpm2_load_pcr_public_key(const char *path, void **ret_pubkey, size_t *ret_pu
                                 return log_oom_debug();
         }
 
-        r = search_and_fopen(path, "re", NULL, (const char**) search, &f, &discovered_path);
+        r = search_and_fopen(path, "re", /* root= */ NULL, (const char**) search, &f, &discovered_path);
         if (r < 0)
                 return log_debug_errno(r, "Failed to find TPM PCR public key file '%s': %m", path);
 

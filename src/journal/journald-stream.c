@@ -99,6 +99,13 @@ void stdout_stream_terminate(StdoutStream *s) {
         if (s->state_file)
                 (void) unlink(s->state_file);
 
+        /* PID 1 keeps a copy of the connection in our fd store, which would keep it open after we close
+         * ours, with nothing reading from it anymore: once the socket buffer is full, the writer would
+         * block forever. Shut it down, so that the writer gets EPIPE instead, as for a stream that isn't
+         * in the fd store, and PID 1 sees EPOLLHUP and drops its copy. */
+        if (s->fdstore)
+                (void) shutdown(s->fd, SHUT_RDWR);
+
         StreamSyncReq *ssr;
         while ((ssr = s->stream_sync_reqs)) {
                 SyncReq *req = ssr->req;
@@ -123,15 +130,27 @@ static int stdout_stream_save(StdoutStream *s) {
 
         if (!s->state_file) {
                 struct stat st;
+                uint64_t cookie;
 
                 r = fstat(s->fd, &st);
                 if (r < 0)
                         return log_ratelimit_warning_errno(errno, JOURNAL_LOG_RATELIMIT,
                                                            "Failed to stat connected stream: %m");
 
-                /* We use device and inode numbers as identifier for the stream */
-                r = asprintf(&s->state_file, "%s/streams/%lu:%lu", s->manager->runtime_directory, (unsigned long) st.st_dev, (unsigned long) st.st_ino);
+                /* Identify the stream by device, inode and socket cookie: socket inode numbers are 32-bit
+                 * and get reused, the cookie never is. Device and inode come first so that older versions
+                 * can still parse the name. */
+                r = socket_get_cookie(s->fd, &cookie);
                 if (r < 0)
+                        return log_ratelimit_warning_errno(r, JOURNAL_LOG_RATELIMIT,
+                                                           "Failed to get cookie of connected stream: %m");
+
+                s->state_file = asprintf_safe("%s/streams/%lu:%lu:%" PRIu64,
+                                              s->manager->runtime_directory,
+                                              (unsigned long) st.st_dev,
+                                              (unsigned long) st.st_ino,
+                                              cookie);
+                if (!s->state_file)
                         return log_oom();
         }
 
@@ -240,7 +259,7 @@ static int stdout_stream_log(
         priority = s->priority;
 
         if (s->level_prefix)
-                syslog_parse_priority(&p, &priority, false);
+                syslog_parse_priority(&p, &priority, /* with_facility= */ false);
 
         if (isempty(p))
                 return 0;
@@ -256,7 +275,7 @@ static int stdout_stream_log(
                 return r;
 
         if (s->forward_to_syslog || s->manager->config.forward_to_syslog)
-                manager_forward_syslog(s->manager, syslog_fixup_facility(priority), s->identifier, p, &s->ucred, NULL);
+                manager_forward_syslog(s->manager, syslog_fixup_facility(priority), s->identifier, p, &s->ucred, /* tv= */ NULL);
 
         if (s->forward_to_kmsg || s->manager->config.forward_to_kmsg)
                 manager_forward_kmsg(s->manager, priority, s->identifier, p, &s->ucred);
@@ -306,7 +325,7 @@ static int stdout_stream_log(
         if (message)
                 iovec[n++] = IOVEC_MAKE_STRING(message);
 
-        manager_dispatch_message(s->manager, iovec, n, m, s->context, NULL, priority, 0);
+        manager_dispatch_message(s->manager, iovec, n, m, s->context, /* tv= */ NULL, priority, /* object_pid= */ 0);
         return 0;
 }
 
@@ -578,7 +597,7 @@ static int stdout_stream_process(sd_event_source *es, int fd, uint32_t revents, 
         cmsg_close_all(&msghdr);
 
         if (l == 0) {
-                (void) stdout_stream_scan(s, s->buffer, s->length, /* force_flush= */ LINE_BREAK_EOF, NULL);
+                (void) stdout_stream_scan(s, s->buffer, s->length, /* force_flush= */ LINE_BREAK_EOF, /* ret_consumed= */ NULL);
                 goto terminate;
         }
 
@@ -589,7 +608,7 @@ static int stdout_stream_process(sd_event_source *es, int fd, uint32_t revents, 
         if (ucred && ucred->pid != s->ucred.pid) {
                 /* Force out any previously half-written lines from a different process, before we switch to
                  * the new ucred structure for everything we just added */
-                r = stdout_stream_scan(s, s->buffer, s->length, /* force_flush= */ LINE_BREAK_PID_CHANGE, NULL);
+                r = stdout_stream_scan(s, s->buffer, s->length, /* force_flush= */ LINE_BREAK_PID_CHANGE, /* ret_consumed= */ NULL);
                 if (r < 0)
                         goto terminate;
 
@@ -833,6 +852,62 @@ static int stdout_stream_restore(Manager *m, const char *fname, int fd) {
         return 0;
 }
 
+static int restore_stream_from_file(Manager *m, DIR *d, const char *path, const char *fname, FDSet *fds, bool with_cookie) {
+        unsigned long st_dev, st_ino;
+        uint64_t cookie = 0;
+        int fd, n, r;
+
+        assert(m);
+        assert(d);
+        assert(path);
+        assert(fname);
+        /* fds may be NULL if no stream fds were passed in, in which case all state files are removed */
+
+        /* Older versions named state files without the socket cookie, see stdout_stream_save() */
+        n = sscanf(fname, "%lu:%lu:%" SCNu64, &st_dev, &st_ino, &cookie);
+        if (n != (with_cookie ? 3 : 2))
+                return 0;
+
+        FDSET_FOREACH(fd, fds) {
+                struct stat st;
+
+                if (fstat(fd, &st) < 0)
+                        return log_error_errno(errno, "Failed to stat %s: %m", fname);
+
+                if (!S_ISSOCK(st.st_mode) || st.st_dev != st_dev || st.st_ino != st_ino)
+                        continue;
+
+                /* Socket inode numbers are reused, so match the cookie too if we have one */
+                if (with_cookie) {
+                        uint64_t c;
+
+                        if (socket_get_cookie(fd, &c) < 0 || c != cookie)
+                                continue;
+                }
+
+                fdset_remove(fds, fd);
+
+                r = stdout_stream_restore(m, fname, fd);
+                if (r < 0) {
+                        /* PID 1 still has the stream in our fd store, see stdout_stream_terminate() */
+                        (void) shutdown(fd, SHUT_RDWR);
+                        safe_close(fd);
+
+                        if (unlinkat(dirfd(d), fname, /* flags= */ 0) < 0)
+                                log_warning_errno(errno, "Failed to remove %s/%s, ignoring: %m", path, fname);
+                }
+
+                return 0;
+        }
+
+        /* No file descriptor? Then let's delete the state file */
+        log_debug("Cannot restore stream file %s", fname);
+        if (unlinkat(dirfd(d), fname, /* flags= */ 0) < 0)
+                log_warning_errno(errno, "Failed to remove %s/%s, ignoring: %m", path, fname);
+
+        return 0;
+}
+
 int manager_restore_streams(Manager *m, FDSet *fds) {
         _cleanup_closedir_ DIR *d = NULL;
         const char *path;
@@ -847,39 +922,21 @@ int manager_restore_streams(Manager *m, FDSet *fds) {
                 return log_warning_errno(errno, "Failed to enumerate %s: %m", path);
         }
 
+        /* Restore streams from state files with socket cookie first, so that state files named without
+         * cookie can only take the fds that are left over: socket inode numbers are reused, and the fd of
+         * a stream with a state file of its own has to stay with that stream. */
         FOREACH_DIRENT(de, d, goto fail) {
-                unsigned long st_dev, st_ino;
-                bool found = false;
-                int fd;
-
-                if (sscanf(de->d_name, "%lu:%lu", &st_dev, &st_ino) != 2)
-                        continue;
-
-                FDSET_FOREACH(fd, fds) {
-                        struct stat st;
-
-                        if (fstat(fd, &st) < 0)
-                                return log_error_errno(errno, "Failed to stat %s: %m", de->d_name);
-
-                        if (S_ISSOCK(st.st_mode) && st.st_dev == st_dev && st.st_ino == st_ino) {
-                                found = true;
-                                break;
-                        }
-                }
-
-                if (!found) {
-                        /* No file descriptor? Then let's delete the state file */
-                        log_debug("Cannot restore stream file %s", de->d_name);
-                        if (unlinkat(dirfd(d), de->d_name, 0) < 0)
-                                log_warning_errno(errno, "Failed to remove %s/%s: %m", path, de->d_name);
-                        continue;
-                }
-
-                fdset_remove(fds, fd);
-
-                r = stdout_stream_restore(m, de->d_name, fd);
+                r = restore_stream_from_file(m, d, path, de->d_name, fds, /* with_cookie= */ true);
                 if (r < 0)
-                        safe_close(fd);
+                        return r;
+        }
+
+        rewinddir(d);
+
+        FOREACH_DIRENT(de, d, goto fail) {
+                r = restore_stream_from_file(m, d, path, de->d_name, fds, /* with_cookie= */ false);
+                if (r < 0)
+                        return r;
         }
 
         return 0;
@@ -918,13 +975,13 @@ int manager_open_stdout_socket(Manager *m, const char *stdout_socket) {
                 if (listen(m->stdout_fd, SOMAXCONN_DELUXE) < 0)
                         return log_error_errno(errno, "listen(%s) failed: %m", sa.un.sun_path);
         } else
-                (void) fd_nonblock(m->stdout_fd, true);
+                (void) fd_nonblock(m->stdout_fd, /* nonblock= */ true);
 
-        r = setsockopt_int(m->stdout_fd, SOL_SOCKET, SO_PASSCRED, true);
+        r = setsockopt_int(m->stdout_fd, SOL_SOCKET, SO_PASSCRED, /* value= */ true);
         if (r < 0)
                 return log_error_errno(r, "Failed to enable SO_PASSCRED: %m");
 
-        r = setsockopt_int(m->stdout_fd, SOL_SOCKET, SO_PASSRIGHTS, false);
+        r = setsockopt_int(m->stdout_fd, SOL_SOCKET, SO_PASSRIGHTS, /* value= */ false);
         if (r < 0)
                 log_debug_errno(r, "Failed to turn off SO_PASSRIGHTS, ignoring: %m");
 
@@ -940,15 +997,7 @@ int manager_open_stdout_socket(Manager *m, const char *stdout_socket) {
 }
 
 void stdout_stream_send_notify(StdoutStream *s) {
-        struct iovec iovec = {
-                .iov_base = (char*) "FDSTORE=1",
-                .iov_len = STRLEN("FDSTORE=1"),
-        };
-        struct msghdr msghdr = {
-                .msg_iov = &iovec,
-                .msg_iovlen = 1,
-        };
-        struct cmsghdr *cmsg;
+        struct iovec iovec = CONST_IOVEC_MAKE_STRING("FDSTORE=1");
         ssize_t l;
 
         assert(s);
@@ -960,22 +1009,12 @@ void stdout_stream_send_notify(StdoutStream *s) {
         /* Store the connection fd in PID 1, so that we get it passed
          * in again on next start */
 
-        msghdr.msg_controllen = CMSG_SPACE(sizeof(int));
-        msghdr.msg_control = alloca0(msghdr.msg_controllen);
-
-        cmsg = CMSG_FIRSTHDR(&msghdr);
-        cmsg->cmsg_level = SOL_SOCKET;
-        cmsg->cmsg_type = SCM_RIGHTS;
-        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-
-        memcpy(CMSG_DATA(cmsg), &s->fd, sizeof(int));
-
-        l = sendmsg(s->manager->notify_fd, &msghdr, MSG_DONTWAIT|MSG_NOSIGNAL);
+        l = send_one_fd_iov(s->manager->notify_fd, s->fd, &iovec, 1, MSG_DONTWAIT);
         if (l < 0) {
-                if (errno == EAGAIN)
+                if (l == -EAGAIN)
                         return;
 
-                log_error_errno(errno, "Failed to send stream file descriptor to service manager: %m");
+                log_error_errno(l, "Failed to send stream file descriptor to service manager: %m");
         } else {
                 log_debug("Successfully sent stream file descriptor to service manager.");
                 s->fdstore = 1;

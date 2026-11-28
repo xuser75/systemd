@@ -4,6 +4,7 @@
 #include "dissect-image.h"
 #include "extract-word.h"
 #include "image-policy.h"
+#include "json-util.h"
 #include "log.h"
 #include "logarithm.h"
 #include "sort-util.h"
@@ -149,9 +150,12 @@ PartitionPolicyFlags image_policy_get(const ImagePolicy *policy, PartitionDesign
                 if (!(data_flags & PARTITION_POLICY_SIGNED))
                         return _PARTITION_POLICY_FLAGS_INVALID;
 
+                /* If the data partition may be used with Verity alone, then the signature partition is
+                 * optional. */
                 return partition_policy_normalized_flags(
                                 &(const PartitionPolicy) {
                                         .flags = PARTITION_POLICY_UNPROTECTED | (data_flags & (PARTITION_POLICY_UNUSED|PARTITION_POLICY_ABSENT)) |
+                                                 (data_flags & PARTITION_POLICY_VERITY ? PARTITION_POLICY_ABSENT : 0) |
                                                  (data_flags & _PARTITION_POLICY_PFLAGS_MASK),
                                         .designator = designator,
                                 });
@@ -175,6 +179,15 @@ PartitionPolicyFlags image_policy_get_exhaustively(const ImagePolicy *policy, Pa
                                 });
 
         return flags;
+}
+
+bool image_policy_requires_signature(const ImagePolicy *policy, PartitionDesignator designator) {
+        PartitionPolicyFlags flags;
+
+        /* A partition with Verity but without a validated root hash signature only satisfies a policy that
+         * allows "verity". */
+        flags = image_policy_get_exhaustively(policy, designator);
+        return flags >= 0 && FLAGS_SET(flags, PARTITION_POLICY_SIGNED) && !FLAGS_SET(flags, PARTITION_POLICY_VERITY);
 }
 
 static PartitionPolicyFlags policy_flag_from_fstype(const char *s) {
@@ -315,6 +328,14 @@ ImagePolicy* image_policy_new_from_dissected(const DissectedImage *image, const 
                                         f |= PARTITION_POLICY_VERITY;
                         }
 
+                        /* A policy without use flags also permits "absent". We pin a data partition without
+                         * known protection as "unprotected", "verity" or "signed", so that the policy requires
+                         * the partition. Replacing the partition with one that uses Verity doesn't weaken its
+                         * protection. The policy therefore permits such a replacement. */
+                        if (!(f & (PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED|PARTITION_POLICY_ENCRYPTED)) &&
+                            !partition_designator_is_verity(pd))
+                                f |= PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED;
+
                         if (image->partition_table_type != PARTITION_BARE) {
                                 if (image->partitions[pd].growfs)
                                         f |= PARTITION_POLICY_GROWFS_ON;
@@ -336,6 +357,20 @@ ImagePolicy* image_policy_new_from_dissected(const DissectedImage *image, const 
         }
 
         return image_policy;
+}
+
+void image_policy_relax_protection(ImagePolicy *p) {
+        assert(p);
+
+        /* Changes a policy from image_policy_new_from_dissected() to allow any Verity protection and
+         * signature for each partition that it pins as verity or signed. The file system types, the other
+         * flags and the absent partitions stay pinned. */
+
+        FOREACH_ARRAY(pp, p->policies, p->n_policies)
+                if (partition_designator_is_verity(pp->designator))
+                        pp->flags = PARTITION_POLICY_OPEN;
+                else if (pp->flags & (PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED))
+                        pp->flags |= PARTITION_POLICY_UNPROTECTED|PARTITION_POLICY_VERITY|PARTITION_POLICY_SIGNED;
 }
 
 int image_policy_from_string(const char *s, bool graceful, ImagePolicy **ret) {
@@ -372,7 +407,7 @@ int image_policy_from_string(const char *s, bool graceful, ImagePolicy **ret) {
                 if (!ret)
                         return 0;
 
-                p = image_policy_new(0);
+                p = image_policy_new(/* n_policies= */ 0);
                 if (!p)
                         return -ENOMEM;
 
@@ -796,7 +831,7 @@ int config_parse_image_policy(
                 return 0;
         }
 
-        r = image_policy_from_string(rvalue, /* graceful */ true, &np);
+        r = image_policy_from_string(rvalue, /* graceful= */ true, &np);
         if (r == -ENOTUNIQ)
                 return log_syntax(unit, LOG_ERR, filename, line, r, "Duplicate rule in image policy, refusing: %s", rvalue);
         if (r == -EBADSLT)
@@ -804,7 +839,7 @@ int config_parse_image_policy(
         if (r == -EBADRQC)
                 return log_syntax(unit, LOG_ERR, filename, line, r, "Unknown partition policy flag in image policy, refusing: %s", rvalue);
         if (r < 0)
-                return log_syntax(unit, LOG_ERR, filename, line, r, "Failed to parse image policy, refusing: %s", rvalue);
+                return log_syntax_parse_error_full(unit, filename, line, r, /* critical= */ true, lvalue, rvalue);
 
         return free_and_replace_full(*p, np, image_policy_free);
 }
@@ -1108,3 +1143,25 @@ const ImagePolicy image_policy_service = {
         },
         .default_flags = PARTITION_POLICY_IGNORE,
 };
+
+int json_dispatch_image_policy(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        _cleanup_(image_policy_freep) ImagePolicy *q = NULL;
+        ImagePolicy **p = ASSERT_PTR(userdata);
+        int r;
+
+        if (sd_json_variant_is_null(variant)) {
+                *p = image_policy_free(*p);
+                return 0;
+        }
+
+        if (!sd_json_variant_is_string(variant))
+                return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL), "JSON field '%s' is not a string.", strna(name));
+
+        r = image_policy_from_string(sd_json_variant_string(variant), /* graceful= */ false, &q);
+        if (r < 0)
+                return json_log(variant, flags, r, "JSON field '%s' is not a valid image policy.", strna(name));
+
+        image_policy_free(*p);
+        *p = TAKE_PTR(q);
+        return 0;
+}

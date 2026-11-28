@@ -23,6 +23,8 @@ systemd_resolved_export_sources = files(
         'resolved-dns-stub.c',
         'resolved-dns-synthesize.c',
         'resolved-dns-transaction.c',
+        'resolved-dns-transport-dns.c',
+        'resolved-dns-transport.c',
         'resolved-dns-trust-anchor.c',
         'resolved-dns-zone.c',
         'resolved-dnssd-bus.c',
@@ -63,6 +65,7 @@ systemd_resolved_export_sources += [resolved_gperf_c, resolved_dnssd_gperf_c, re
 
 if conf.get('ENABLE_DNS_OVER_TLS') == 1
         systemd_resolved_export_sources += files(
+                'resolved-dns-transport-dot.c',
                 'resolved-dnstls.c',
         )
 endif
@@ -86,7 +89,6 @@ executables += [
         },
         executable_template + resolve_common_template + {
                 'name' : 'resolvectl',
-                'public' : true,
                 'sources' : files(
                         'resolvconf-compat.c',
                         'resolvectl.c',
@@ -154,6 +156,10 @@ executables += [
                 'conditions' : ['HAVE_OPENSSL'],
         },
         resolve_test_template + {
+                'sources' : files('test-dns-scope.c'),
+                'link_args' : ['-Wl,--wrap=sendmsg', '-Wl,--wrap=__sendmsg64'],
+        },
+        resolve_test_template + {
                 'sources' : files('test-dns-search-domain.c'),
         },
         resolve_test_template + {
@@ -166,10 +172,16 @@ executables += [
                 'sources' : files('test-resolved-link.c'),
         },
         resolve_test_template + {
+                'sources' : files('test-resolved-transport.c'),
+        },
+        resolve_test_template + {
                 'sources' : files('test-dns-query.c'),
         },
         resolve_test_template + {
                 'sources' : files('test-dns-server.c'),
+        },
+        resolve_test_template + {
+                'sources' : files('test-dns-stub.c'),
         },
         resolve_test_template + {
                 'sources' : files('test-dns-transaction.c'),

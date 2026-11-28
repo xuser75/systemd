@@ -6,6 +6,7 @@
 #include "alloc-util.h"
 #include "audit-util.h"
 #include "cgroup-util.h"
+#include "constants.h"
 #include "env-util.h"
 #include "fd-util.h"
 #include "fileio.h"
@@ -82,7 +83,7 @@ static size_t cache_max(void) {
                 uint64_t mem_total;
                 int r;
 
-                r = procfs_memory_get(&mem_total, NULL);
+                r = procfs_memory_get(&mem_total, /* ret_used= */ NULL);
                 if (r < 0) {
                         log_warning_errno(r, "Cannot query /proc/meminfo for MemTotal: %m");
                         cached = CACHE_MAX_FALLBACK;
@@ -142,7 +143,7 @@ static int client_context_new(Manager *m, pid_t pid, ClientContext **ret) {
                 .capability_quintet = CAPABILITY_QUINTET_NULL,
         };
 
-        r = hashmap_ensure_put(&m->client_contexts, NULL, PID_TO_PTR(pid), c);
+        r = hashmap_ensure_put(&m->client_contexts, /* hash_ops= */ NULL, PID_TO_PTR(pid), c);
         if (r < 0)
                 return r;
 
@@ -346,15 +347,12 @@ static int client_context_read_invocation_id(
         if (!c->unit)
                 return 0;
 
-        if (c->user_unit) {
-                r = asprintf(&p, "/run/user/" UID_FMT "/systemd/units/invocation:%s", c->owner_uid, c->user_unit);
-                if (r < 0)
-                        return r;
-        } else {
-                p = strjoin("/run/systemd/units/invocation:", c->unit);
-                if (!p)
-                        return -ENOMEM;
-        }
+        if (c->user_unit)
+                p = asprintf_safe("/run/user/" UID_FMT UNIT_INVOCATION_PARTIAL_PATH ":%s", c->owner_uid, c->user_unit);
+        else
+                p = strjoin(UNIT_INVOCATION_PATH ":", c->unit);
+        if (!p)
+                return -ENOMEM;
 
         r = readlink_malloc(p, &value);
         if (r < 0)
@@ -374,7 +372,7 @@ static int client_context_read_log_level_max(
         if (!c->unit)
                 return 0;
 
-        p = strjoina("/run/systemd/units/log-level-max:", c->unit);
+        p = strjoina(UNIT_LOG_LEVEL_MAX_PATH ":", c->unit);
         r = readlink_malloc(p, &value);
         if (r < 0)
                 return r;
@@ -403,7 +401,7 @@ static int client_context_read_extra_fields(
         if (!c->unit)
                 return 0;
 
-        p = strjoina("/run/systemd/units/log-extra-fields:", c->unit);
+        p = strjoina(UNIT_LOG_EXTRA_FIELDS_PATH ":", c->unit);
 
         if (c->extra_fields_mtime != NSEC_INFINITY) {
                 if (stat(p, &st) < 0) {
@@ -435,7 +433,7 @@ static int client_context_read_extra_fields(
 
         q = data, left = size;
         while (left > 0) {
-                uint8_t *field, *eq;
+                uint8_t *field;
                 uint64_t v, n;
 
                 if (left < sizeof(uint64_t))
@@ -454,11 +452,7 @@ static int client_context_read_extra_fields(
 
                 field = q + sizeof(uint64_t);
 
-                eq = memchr(field, '=', v);
-                if (!eq)
-                        return -EBADMSG;
-
-                if (!journal_field_valid((const char *) field, eq - field, false))
+                if (!journal_field_and_data_valid(field, v, /* allow_protected= */ false))
                         return -EBADMSG;
 
                 if (!GREEDY_REALLOC(iovec, n_iovec+1))
@@ -490,7 +484,7 @@ static int client_context_read_log_ratelimit_interval(ClientContext *c) {
         if (!c->unit)
                 return 0;
 
-        p = strjoina("/run/systemd/units/log-rate-limit-interval:", c->unit);
+        p = strjoina(UNIT_LOG_RATE_LIMIT_INTERVAL_PATH ":", c->unit);
         r = readlink_malloc(p, &value);
         if (r < 0)
                 return r;
@@ -513,7 +507,7 @@ static int client_context_read_log_ratelimit_burst(ClientContext *c) {
         if (!c->unit)
                 return 0;
 
-        p = strjoina("/run/systemd/units/log-rate-limit-burst:", c->unit);
+        p = strjoina(UNIT_LOG_RATE_LIMIT_BURST_PATH ":", c->unit);
         r = readlink_malloc(p, &value);
         if (r < 0)
                 return r;
@@ -704,7 +698,7 @@ static void client_context_try_shrink_to(Manager *m, size_t limit) {
 }
 
 void client_context_flush_regular(Manager *m) {
-        client_context_try_shrink_to(m, 0);
+        client_context_try_shrink_to(m, /* limit= */ 0);
 }
 
 void client_context_flush_all(Manager *m) {
@@ -753,7 +747,7 @@ static int client_context_get_internal(
                                 c->in_lru = false;
                         }
 
-                        c->n_ref++;
+                        ref_counter_inc(&c->n_ref);
                 }
 
                 client_context_maybe_refresh(m, c, ucred, label, unit_id, USEC_INFINITY);
@@ -769,7 +763,7 @@ static int client_context_get_internal(
                 return r;
 
         if (add_ref)
-                c->n_ref++;
+                ref_counter_inc(&c->n_ref);
         else {
                 r = prioq_put(m->client_contexts_lru, c, &c->lru_index);
                 if (r < 0) {
@@ -814,11 +808,9 @@ ClientContext *client_context_release(Manager *m, ClientContext *c) {
         if (!c)
                 return NULL;
 
-        assert(c->n_ref > 0);
         assert(!c->in_lru);
 
-        c->n_ref--;
-        if (c->n_ref > 0)
+        if (ref_counter_dec(&c->n_ref) > 0)
                 return NULL;
 
         /* The entry is not pinned anymore, let's add it to the LRU prioq if we can. If we can't we'll drop it

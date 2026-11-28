@@ -22,7 +22,7 @@
 #include "resolved-dns-server.h"
 #include "resolved-dns-stream.h"
 #include "resolved-dns-transaction.h"
-#include "resolved-dnstls.h"
+#include "resolved-dns-transport.h"
 #include "resolved-link.h"
 #include "resolved-llmnr.h"
 #include "resolved-manager.h"
@@ -123,7 +123,7 @@ DnsTransaction* dns_transaction_free(DnsTransaction *t) {
 
         log_debug("Freeing transaction %" PRIu16 ".", t->id);
 
-        dns_transaction_close_connection(t, true);
+        dns_transaction_close_connection(t, /* use_graveyard= */ true);
         dns_transaction_stop_timeout(t);
 
         dns_packet_unref(t->sent);
@@ -283,7 +283,7 @@ int dns_transaction_new(
         if (hashmap_size(s->manager->dns_transactions) >= TRANSACTIONS_MAX)
                 return -EBUSY;
 
-        r = hashmap_ensure_allocated(&s->manager->dns_transactions, NULL);
+        r = hashmap_ensure_allocated(&s->manager->dns_transactions, /* hash_ops= */ NULL);
         if (r < 0)
                 return r;
 
@@ -381,10 +381,8 @@ static void dns_transaction_tentative(DnsTransaction *t, DnsPacket *p) {
 
         /* RFC 4795, Section 4.1 says that the peer with the
          * lexicographically smaller IP address loses */
-        if (memcmp(&p->sender, &p->destination, FAMILY_ADDRESS_SIZE(p->family)) >= 0) {
-                log_debug("Peer has lexicographically larger IP address and thus lost in the conflict.");
-                return;
-        }
+        if (memcmp(&p->sender, &p->destination, FAMILY_ADDRESS_SIZE(p->family)) >= 0)
+                return (void) log_debug("Peer has lexicographically larger IP address and thus lost in the conflict.");
 
         log_debug("We have the lexicographically larger IP address and thus lost in the conflict.");
 
@@ -446,7 +444,7 @@ void dns_transaction_complete(DnsTransaction *t, DnsTransactionState state) {
 
         t->state = state;
 
-        dns_transaction_close_connection(t, true);
+        dns_transaction_close_connection(t, /* use_graveyard= */ true);
         dns_transaction_stop_timeout(t);
 
         /* Notify all queries that are interested, but make sure the
@@ -461,7 +459,7 @@ void dns_transaction_complete(DnsTransaction *t, DnsTransactionState state) {
                 dns_zone_item_notify(z);
         SWAP_TWO(t->notify_zone_items, t->notify_zone_items_done);
         if (t->probing && t->state == DNS_TRANSACTION_ATTEMPTS_MAX_REACHED)
-                (void) dns_scope_announce(t->scope, false);
+                (void) dns_scope_announce(t->scope, /* goodbye= */ false);
 
         SET_FOREACH_MOVE(d, t->notify_transactions_done, t->notify_transactions)
                 dns_transaction_notify(d, t);
@@ -496,12 +494,8 @@ static int dns_transaction_pick_server(DnsTransaction *t) {
         if (server != t->server)
                 t->clamp_feature_level_servfail = _DNS_SERVER_FEATURE_LEVEL_INVALID;
 
-        t->current_feature_level = dns_server_possible_feature_level(server);
-
-        /* Clamp the feature level if that is requested. */
-        if (t->clamp_feature_level_servfail != _DNS_SERVER_FEATURE_LEVEL_INVALID &&
-            t->current_feature_level > t->clamp_feature_level_servfail)
-                t->current_feature_level = t->clamp_feature_level_servfail;
+        /* Use the server's possible feature level, clamped if that is requested. */
+        t->current_feature_level = dns_server_possible_feature_level_clamped(server, &t->clamp_feature_level_servfail);
 
         log_debug("Using feature level %s for transaction %u.", dns_server_feature_level_to_string(t->current_feature_level), t->id);
 
@@ -562,7 +556,7 @@ static int dns_transaction_maybe_restart(DnsTransaction *t) {
         if (!t->server)
                 return 0;
 
-        if (t->current_feature_level <= dns_server_possible_feature_level(t->server))
+        if (dns_server_feature_level_compare(t->current_feature_level, dns_server_possible_feature_level(t->server)) <= 0)
                 return 0;
 
         /* The server's current feature level is lower than when we sent the original query. We learnt something from
@@ -584,7 +578,7 @@ static int dns_transaction_maybe_restart(DnsTransaction *t) {
 static void on_transaction_stream_error(DnsTransaction *t, int error) {
         assert(t);
 
-        dns_transaction_close_connection(t, true);
+        dns_transaction_close_connection(t, /* use_graveyard= */ true);
 
         if (ERRNO_IS_DISCONNECT(error)) {
                 if (t->scope->protocol == DNS_PROTOCOL_LLMNR) {
@@ -594,7 +588,7 @@ static void on_transaction_stream_error(DnsTransaction *t, int error) {
                         return;
                 }
 
-                dns_transaction_retry(t, true);
+                dns_transaction_retry(t, /* next_server= */ true);
                 return;
         }
         if (error != 0)
@@ -610,7 +604,7 @@ static int dns_transaction_on_stream_packet(DnsTransaction *t, DnsStream *s, Dns
 
         encrypted = s->encrypted;
 
-        dns_transaction_close_connection(t, true);
+        dns_transaction_close_connection(t, /* use_graveyard= */ true);
 
         if (dns_packet_validate_reply(p) <= 0) {
                 log_debug("Invalid TCP reply packet.");
@@ -684,31 +678,51 @@ static int on_stream_packet(DnsStream *s, DnsPacket *p) {
         return 0;
 }
 
-static uint16_t dns_transaction_port(DnsTransaction *t) {
+int dns_transaction_stream_new(
+                DnsTransaction *t,
+                DnsStreamType type,
+                int fd,
+                const union sockaddr_union *tfo_address,
+                usec_t connect_timeout_usec,
+                DnsStream **ret) {
+
+        DnsStream *s;
+        int r;
+
         assert(t);
+        assert(fd >= 0);
+        assert(ret);
 
-        if (t->server->port > 0)
-                return t->server->port;
+        /* Wraps a connected TCP socket into a stream delivering replies to the transaction logic. On
+         * success the stream takes possession of the fd. */
 
-        return DNS_SERVER_FEATURE_LEVEL_IS_TLS(t->current_feature_level) ? 853 : 53;
+        r = dns_stream_new(t->scope->manager, &s, type, t->scope->protocol, fd, tfo_address,
+                           on_stream_packet, on_stream_complete, connect_timeout_usec);
+        if (r < 0)
+                return r;
+
+        /* The interface index is difficult to determine if we are connecting to the local host, hence fill
+         * this in right away instead of determining it from the socket */
+        s->ifindex = dns_scope_ifindex(t->scope);
+
+        *ret = s;
+        return 0;
 }
 
 static int dns_transaction_emit_tcp(DnsTransaction *t) {
-        usec_t stream_timeout_usec = DNS_STREAM_DEFAULT_TIMEOUT_USEC;
         _cleanup_(dns_stream_unrefp) DnsStream *s = NULL;
-        _cleanup_close_ int fd = -EBADF;
-        union sockaddr_union sa;
-        DnsStreamType type;
         int r;
 
         assert(t);
         assert(t->sent);
 
-        dns_transaction_close_connection(t, true);
+        dns_transaction_close_connection(t, /* use_graveyard= */ true);
 
         switch (t->scope->protocol) {
 
-        case DNS_PROTOCOL_DNS:
+        case DNS_PROTOCOL_DNS: {
+                DnsServerTransport *tr;
+
                 r = dns_transaction_pick_server(t);
                 if (r < 0)
                         return r;
@@ -725,26 +739,25 @@ static int dns_transaction_emit_tcp(DnsTransaction *t) {
                                 return r;
                 }
 
-                if (t->server->stream && (DNS_SERVER_FEATURE_LEVEL_IS_TLS(t->current_feature_level) == t->server->stream->encrypted))
-                        s = dns_stream_ref(t->server->stream);
-                else
-                        fd = dns_scope_socket_tcp(t->scope, AF_UNSPEC, NULL, t->server, dns_transaction_port(t), &sa);
+                tr = dns_server_transport(t->server, t->current_feature_level.transport);
+                if (!tr)
+                        return -EAFNOSUPPORT;
 
-                /* Lower timeout in DNS-over-TLS opportunistic mode. In environments where DoT is blocked
-                 * without ICMP response overly long delays when contacting DoT servers are nasty, in
-                 * particular if multiple DNS servers are defined which we try in turn and all are
-                 * blocked. Hence, substantially lower the timeout in that case. */
-                if (DNS_SERVER_FEATURE_LEVEL_IS_TLS(t->current_feature_level) &&
-                    dns_server_get_dns_over_tls_mode(t->server) == DNS_OVER_TLS_OPPORTUNISTIC)
-                        stream_timeout_usec = DNS_STREAM_OPPORTUNISTIC_TLS_TIMEOUT_USEC;
+                /* The transport either hands us its existing long-lived stream, or opens a new one */
+                r = dns_server_transport_open_stream(tr, t, &s);
+                if (r < 0)
+                        return r;
 
-                type = DNS_STREAM_LOOKUP;
                 break;
+        }
 
-        case DNS_PROTOCOL_LLMNR:
+        case DNS_PROTOCOL_LLMNR: {
+                _cleanup_close_ int fd = -EBADF;
+                union sockaddr_union sa;
+
                 /* When we already received a reply to this (but it was truncated), send to its sender address */
                 if (t->received)
-                        fd = dns_scope_socket_tcp(t->scope, t->received->family, &t->received->sender, NULL, t->received->sender_port, &sa);
+                        fd = dns_scope_socket_tcp(t->scope, t->received->family, &t->received->sender, /* server= */ NULL, t->received->sender_port, &sa);
                 else {
                         union in_addr_union address;
                         int family = AF_UNSPEC;
@@ -761,60 +774,22 @@ static int dns_transaction_emit_tcp(DnsTransaction *t) {
                         if (family != t->scope->family)
                                 return -ESRCH;
 
-                        fd = dns_scope_socket_tcp(t->scope, family, &address, NULL, LLMNR_PORT, &sa);
+                        fd = dns_scope_socket_tcp(t->scope, family, &address, /* server= */ NULL, LLMNR_PORT, &sa);
                 }
 
-                type = DNS_STREAM_LLMNR_SEND;
-                break;
-
-        default:
-                return -EAFNOSUPPORT;
-        }
-
-        if (!s) {
                 if (fd < 0)
                         return fd;
 
-                r = dns_stream_new(t->scope->manager, &s, type, t->scope->protocol, fd, &sa,
-                                   on_stream_packet, on_stream_complete, stream_timeout_usec);
+                r = dns_transaction_stream_new(t, DNS_STREAM_LLMNR_SEND, fd, &sa, DNS_STREAM_DEFAULT_TIMEOUT_USEC, &s);
                 if (r < 0)
                         return r;
 
-                fd = -EBADF;
+                TAKE_FD(fd);
+                break;
+        }
 
-#if ENABLE_DNS_OVER_TLS
-                if (t->scope->protocol == DNS_PROTOCOL_DNS &&
-                    DNS_SERVER_FEATURE_LEVEL_IS_TLS(t->current_feature_level)) {
-
-                        assert(t->server);
-                        r = dnstls_stream_connect_tls(s, t->server);
-                        if (r < 0) {
-                                /* If libcrypto is not available treat this like a TLS connection loss, so
-                                 * that opportunistic DNS-over-TLS downgrades to plaintext instead of
-                                 * re-selecting a TLS feature level and failing on every attempt. */
-                                if (r == -EOPNOTSUPP) {
-                                        log_struct_once(LOG_WARNING,
-                                                        LOG_MESSAGE_ID(SD_MESSAGE_MISSING_DEPENDENCY_STR),
-                                                        LOG_ITEM("FEATURE=DNS-over-TLS"),
-                                                        LOG_MESSAGE("DNS-over-TLS has been requested but the required TLS libraries (libssl/libcrypto) are not installed."));
-                                        dns_server_packet_lost(t->server, IPPROTO_TCP, t->current_feature_level);
-                                        return -ECONNREFUSED;
-                                }
-                                return r;
-                        }
-                }
-#endif
-
-                if (t->server) {
-                        dns_server_unref_stream(t->server);
-                        s->server = dns_server_ref(t->server);
-                        t->server->stream = dns_stream_ref(s);
-                }
-
-                /* The interface index is difficult to determine if we are
-                 * connecting to the local host, hence fill this in right away
-                 * instead of determining it from the socket */
-                s->ifindex = dns_scope_ifindex(t->scope);
+        default:
+                return -EAFNOSUPPORT;
         }
 
         t->stream = TAKE_PTR(s);
@@ -847,6 +822,11 @@ static void dns_transaction_cache_answer(DnsTransaction *t) {
 
         /* If validation is turned off for this transaction, but DNSSEC is on, then let's not cache this */
         if (FLAGS_SET(t->query_flags, SD_RESOLVED_NO_VALIDATE) && t->scope->dnssec_mode != DNSSEC_NO)
+                return;
+
+        /* Don't cache replies to bypass queries with checking disabled, regardless of DNSSEC mode. This only
+         * matters if the client's packet goes out as is, see dns_transaction_make_packet(). */
+        if (t->bypass && t->bypass->protocol == t->scope->protocol && DNS_PACKET_CD(t->bypass))
                 return;
 
         /* Same if the reply could not be validated merely because the query went out without DO (e.g. a
@@ -1059,7 +1039,7 @@ static int dns_transaction_has_positive_answer(DnsTransaction *t, DnsAnswerFlags
         if (r != 0)
                 return r;
 
-        r = dns_answer_find_cname_or_dname(t->answer, dns_transaction_key(t), NULL, flags);
+        r = dns_answer_find_cname_or_dname(t->answer, dns_transaction_key(t), /* ret= */ NULL, flags);
         if (r != 0)
                 return r;
 
@@ -1088,7 +1068,7 @@ static int dns_transaction_fix_rcode(DnsTransaction *t) {
         if (t->answer_rcode != DNS_RCODE_NXDOMAIN)
                 return 0;
 
-        r = dns_transaction_has_positive_answer(t, NULL);
+        r = dns_transaction_has_positive_answer(t, /* flags= */ NULL);
         if (r <= 0)
                 return r;
 
@@ -1205,7 +1185,7 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
                 if (t->server)
                         dns_server_packet_udp_fragmented(t->server, dns_packet_size_unfragmented(p));
 
-                if (t->current_feature_level > DNS_SERVER_FEATURE_LEVEL_UDP) {
+                if (DNS_SERVER_FEATURE_LEVEL_IS_EDNS0(t->current_feature_level)) {
                         /* Packet was fragmented. Let's retry with TCP to avoid fragmentation attack
                          * issues. (We don't do that on the lowest feature level however, since crappy DNS
                          * servers often do not implement TCP, hence falling back to TCP on fragmentation is
@@ -1297,7 +1277,7 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
                                                   FORMAT_DNS_EDE_RCODE(t->answer_ede_rcode),
                                                   isempty(t->answer_ede_msg) ? "" : ": ",
                                                   strempty(t->answer_ede_msg));
-                                        dns_transaction_retry(t, false);
+                                        dns_transaction_retry(t, /* next_server= */ false);
                                         return;
                                 }
 
@@ -1313,14 +1293,16 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
 
                         /* Request failed, immediately try again with reduced features */
 
-                        if (t->current_feature_level <= DNS_SERVER_FEATURE_LEVEL_UDP) {
+                        DnsServerFeatureLevel reduced;
+                        if (!dns_server_feature_level_reduce(t->server, t->current_feature_level, &reduced)) {
 
-                                /* This was already at UDP feature level? If so, it doesn't make sense to downgrade
-                                 * this transaction anymore, but let's see if it might make sense to send the request
-                                 * to a different DNS server instead. If not let's process the response, and accept the
-                                 * rcode. Note that we don't retry on TCP, since that's a suitable way to mitigate
-                                 * packet loss, but is not going to give us better rcodes should we actually have
-                                 * managed to get them already at UDP level. */
+                                /* This was already at the lowest feature level the policy permits (e.g. UDP
+                                 * without EDNS0)? If so, it doesn't make sense to downgrade this transaction
+                                 * anymore, but let's see if it might make sense to send the request to a different
+                                 * DNS server instead. If not let's process the response, and accept the rcode. Note
+                                 * that we don't retry on TCP, since that's a suitable way to mitigate packet loss,
+                                 * but is not going to give us better rcodes should we actually have managed to get
+                                 * them already at UDP level. */
 
                                 if (dns_transaction_limited_retry(t))
                                         return;
@@ -1337,30 +1319,20 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
                          * is retried without actually downgrading. If the next try also fails we will downgrade by
                          * hitting the else branch below. */
                         if (dns_packet_rcode(p) == DNS_RCODE_SERVFAIL &&
-                            t->clamp_feature_level_servfail < 0) {
+                            !dns_server_feature_level_is_valid(t->clamp_feature_level_servfail)) {
                                 t->clamp_feature_level_servfail = t->current_feature_level;
                                 log_debug("Server returned error %s, retrying transaction.",
                                           FORMAT_DNS_RCODE(dns_packet_rcode(p)));
                         } else {
                                 /* Reduce this feature level by one and try again. */
-                                switch (t->current_feature_level) {
-                                case DNS_SERVER_FEATURE_LEVEL_TLS_DO:
-                                        t->clamp_feature_level_servfail = DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN;
-                                        break;
-                                case DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN + 1:
-                                        /* Skip plain TLS when TLS is not supported */
-                                        t->clamp_feature_level_servfail = DNS_SERVER_FEATURE_LEVEL_TLS_PLAIN - 1;
-                                        break;
-                                default:
-                                        t->clamp_feature_level_servfail = t->current_feature_level - 1;
-                                }
+                                t->clamp_feature_level_servfail = reduced;
 
                                 log_debug("Server returned error %s, retrying transaction with reduced feature level %s.",
                                           FORMAT_DNS_RCODE(dns_packet_rcode(p)),
                                           dns_server_feature_level_to_string(t->clamp_feature_level_servfail));
                         }
 
-                        dns_transaction_retry(t, false /* use the same server */);
+                        dns_transaction_retry(t, /* next_server= */ false /* use the same server */);
                         return;
                 }
 
@@ -1398,7 +1370,7 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
                  * rcode and subsequently downgraded the protocol */
 
                 if (IN_SET(dns_packet_rcode(p), DNS_RCODE_SUCCESS, DNS_RCODE_NXDOMAIN) &&
-                    t->clamp_feature_level_servfail != _DNS_SERVER_FEATURE_LEVEL_INVALID)
+                    dns_server_feature_level_is_valid(t->clamp_feature_level_servfail))
                         dns_server_packet_rcode_downgrade(t->server, t->clamp_feature_level_servfail);
 
                 /* Report that the OPT RR was missing */
@@ -1468,7 +1440,7 @@ void dns_transaction_process_reply(DnsTransaction *t, DnsPacket *p, bool encrypt
         if (r > 0) {
                 /* There are DNSSEC transactions pending now. Update the state accordingly. */
                 t->state = DNS_TRANSACTION_VALIDATING;
-                dns_transaction_close_connection(t, true);
+                dns_transaction_close_connection(t, /* use_graveyard= */ true);
                 dns_transaction_stop_timeout(t);
                 return;
         }
@@ -1526,7 +1498,7 @@ static int on_dns_packet(sd_event_source *s, int fd, uint32_t revents, void *use
                 return 0;
         }
 
-        dns_transaction_process_reply(t, p, false);
+        dns_transaction_process_reply(t, p, /* encrypted= */ false);
         return 0;
 }
 
@@ -1536,6 +1508,7 @@ static int dns_transaction_emit_udp(DnsTransaction *t) {
         assert(t);
 
         if (t->scope->protocol == DNS_PROTOCOL_DNS) {
+                DnsServerTransport *tr;
 
                 r = dns_transaction_pick_server(t);
                 if (r < 0)
@@ -1544,7 +1517,11 @@ static int dns_transaction_emit_udp(DnsTransaction *t) {
                 if (manager_server_is_stub(t->scope->manager, t->server))
                         return -ELOOP;
 
-                if (t->current_feature_level < DNS_SERVER_FEATURE_LEVEL_UDP || DNS_SERVER_FEATURE_LEVEL_IS_TLS(t->current_feature_level))
+                tr = dns_server_transport(t->server, t->current_feature_level.transport);
+                if (!tr)
+                        return -EAFNOSUPPORT;
+
+                if (!DNS_SERVER_FEATURE_LEVEL_IS_UDP(t->current_feature_level))
                         return -EAGAIN; /* Sorry, can't do UDP, try TCP! */
 
                 if (!t->bypass && !dns_server_dnssec_supported(t->server) && dns_type_is_dnssec(dns_transaction_key(t)->type))
@@ -1553,12 +1530,12 @@ static int dns_transaction_emit_udp(DnsTransaction *t) {
                 if (r > 0 || t->dns_udp_fd < 0) { /* Server changed, or no connection yet. */
                         int fd;
 
-                        dns_transaction_close_connection(t, true);
+                        dns_transaction_close_connection(t, /* use_graveyard= */ true);
 
                         /* Before we allocate a new UDP socket, let's process the graveyard a bit to free some fds */
                         manager_socket_graveyard_process(t->scope->manager);
 
-                        fd = dns_scope_socket_udp(t->scope, t->server);
+                        fd = dns_server_transport_open_datagram(tr, t->scope);
                         if (fd < 0)
                                 return fd;
 
@@ -1578,7 +1555,7 @@ static int dns_transaction_emit_udp(DnsTransaction *t) {
                                 return r;
                 }
         } else
-                dns_transaction_close_connection(t, true);
+                dns_transaction_close_connection(t, /* use_graveyard= */ true);
 
         r = dns_scope_emit_udp(t->scope, t->dns_udp_fd, t->server ? t->server->family : AF_UNSPEC, t->sent);
         if (r < 0)
@@ -1613,7 +1590,8 @@ static int on_transaction_timeout(sd_event_source *s, usec_t usec, void *userdat
                          * dns_transaction_maybe_restart() does, so that a late reply to an earlier attempt
                          * cannot pass for a reply to the retry. Close the connection first, while t->sent
                          * still refers to the packet that may be queued on it. */
-                        if (t->current_feature_level != dns_server_possible_feature_level(t->server)) {
+                        if (!dns_server_feature_level_equal(t->current_feature_level,
+                                                            dns_server_possible_feature_level(t->server))) {
                                 dns_transaction_close_connection(t, /* use_graveyard= */ true);
                                 dns_transaction_shuffle_id(t);
                         }
@@ -1652,7 +1630,7 @@ static int dns_transaction_setup_timeout(
                 t->scope->manager->event,
                 &t->timeout_event_source,
                 CLOCK_BOOTTIME,
-                timeout_usec, 0,
+                timeout_usec, /* accuracy= */ 0,
                 on_transaction_timeout, t);
         if (r < 0)
                 return r;
@@ -1710,7 +1688,7 @@ static void dns_transaction_randomize_answer(DnsTransaction *t) {
         if (dns_answer_size(t->answer) <= 1)
                 return;
 
-        r = dns_answer_reserve_or_clone(&t->answer, 0);
+        r = dns_answer_reserve_or_clone(&t->answer, /* n_free= */ 0);
         if (r < 0) /* If this fails, just don't randomize, this is non-essential stuff after all */
                 return (void) log_debug_errno(r, "Failed to clone answer record, not randomizing RR order of answer: %m");
 
@@ -1807,7 +1785,7 @@ static int dns_transaction_prepare(DnsTransaction *t, usec_t ts) {
 
         /* Check the zone. */
         if (!FLAGS_SET(t->query_flags, SD_RESOLVED_NO_ZONE)) {
-                r = dns_zone_lookup(&t->scope->zone, dns_transaction_key(t), dns_scope_ifindex(t->scope), &t->answer, NULL, NULL);
+                r = dns_zone_lookup(&t->scope->zone, dns_transaction_key(t), dns_scope_ifindex(t->scope), &t->answer, /* soa= */ NULL, /* tentative= */ NULL);
                 if (r < 0)
                         return r;
                 if (r > 0) {
@@ -1912,7 +1890,7 @@ static int dns_packet_append_zone(DnsPacket *p, DnsTransaction *t, DnsResourceKe
         if (k->type != DNS_TYPE_ANY)
                 return 0;
 
-        r = dns_zone_lookup(&t->scope->zone, k, t->scope->link->ifindex, &answer, NULL, &tentative);
+        r = dns_zone_lookup(&t->scope->zone, k, t->scope->link->ifindex, &answer, /* soa= */ NULL, &tentative);
         if (r < 0)
                 return r;
 
@@ -1933,11 +1911,11 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
         assert(ret_packet);
         assert(ret_keys);
 
-        r = dns_packet_new_query(&p, t->scope->protocol, 0, false);
+        r = dns_packet_new_query(&p, t->scope->protocol, /* min_alloc_dsize= */ 0, /* dnssec_checking_disabled= */ false);
         if (r < 0)
                 return r;
 
-        r = dns_packet_append_key(p, dns_transaction_key(t), 0, NULL);
+        r = dns_packet_append_key(p, dns_transaction_key(t), /* flags= */ 0, /* start= */ NULL);
         if (r < 0)
                 return r;
 
@@ -1946,7 +1924,7 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
         if (dns_key_is_shared(dns_transaction_key(t)))
                 add_known_answers = true;
 
-        r = dns_packet_append_zone(p, t, dns_transaction_key(t), NULL);
+        r = dns_packet_append_zone(p, t, dns_transaction_key(t), /* nscount= */ NULL);
         if (r < 0)
                 return r;
 
@@ -1972,7 +1950,7 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
                 if (!set_contains(keys, dns_transaction_key(other))) {
                         size_t saved_packet_size;
 
-                        r = dns_packet_append_key(p, dns_transaction_key(other), 0, &saved_packet_size);
+                        r = dns_packet_append_key(p, dns_transaction_key(other), /* flags= */ 0, &saved_packet_size);
                         /* If we can't stuff more questions into the packet, just give up.
                          * One of the 'other' transactions will fire later and take care of the rest. */
                         if (r == -EMSGSIZE)
@@ -1980,7 +1958,7 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
                         if (r < 0)
                                 return r;
 
-                        r = dns_packet_append_zone(p, t, dns_transaction_key(other), NULL);
+                        r = dns_packet_append_zone(p, t, dns_transaction_key(other), /* nscount= */ NULL);
                         if (r == -EMSGSIZE) {
                                 dns_packet_truncate(p, saved_packet_size);
                                 break;
@@ -2018,7 +1996,7 @@ static int mdns_make_dummy_packet(DnsTransaction *t, DnsPacket **ret_packet, Set
 
         /* Append known answers section if we're asking for any shared record */
         if (add_known_answers) {
-                r = dns_cache_export_shared_to_packet(&t->scope->cache, p, ts, 0);
+                r = dns_cache_export_shared_to_packet(&t->scope->cache, p, ts, /* max_rr= */ 0);
                 if (r < 0)
                         return r;
         }
@@ -2055,14 +2033,14 @@ static int dns_transaction_make_packet_mdns(DnsTransaction *t) {
         }
 
         /* Then, create actual packet. */
-        r = dns_packet_new_query(&p, t->scope->protocol, 0, false);
+        r = dns_packet_new_query(&p, t->scope->protocol, /* min_alloc_dsize= */ 0, /* dnssec_checking_disabled= */ false);
         if (r < 0)
                 return r;
 
         /* Questions */
         c = 0;
         SET_FOREACH(k, keys) {
-                r = dns_packet_append_key(p, k, 0, NULL);
+                r = dns_packet_append_key(p, k, /* flags= */ 0, /* start= */ NULL);
                 if (r < 0)
                         return r;
                 c++;
@@ -2120,7 +2098,7 @@ static int dns_transaction_make_packet(DnsTransaction *t) {
                 if (r < 0)
                         return r;
 
-                r = dns_packet_append_key(p, dns_transaction_key(t), 0, NULL);
+                r = dns_packet_append_key(p, dns_transaction_key(t), /* flags= */ 0, /* start= */ NULL);
                 if (r < 0)
                         return r;
 
@@ -2305,7 +2283,7 @@ static int dns_transaction_add_dnssec_transaction(DnsTransaction *t, DnsResource
 
         aux = dns_scope_find_transaction(t->scope, key, t->query_flags);
         if (!aux) {
-                r = dns_transaction_new(&aux, t->scope, key, NULL, t->query_flags);
+                r = dns_transaction_new(&aux, t->scope, key, /* bypass= */ NULL, t->query_flags);
                 if (r < 0)
                         return r;
         } else {
@@ -2329,15 +2307,15 @@ static int dns_transaction_add_dnssec_transaction(DnsTransaction *t, DnsResource
                 }
         }
 
-        r = set_ensure_allocated(&aux->notify_transactions_done, NULL);
+        r = set_ensure_allocated(&aux->notify_transactions_done, /* hash_ops= */ NULL);
         if (r < 0)
                 return r;
 
-        r = set_ensure_put(&t->dnssec_transactions, NULL, aux);
+        r = set_ensure_put(&t->dnssec_transactions, /* hash_ops= */ NULL, aux);
         if (r < 0)
                 return r;
 
-        r = set_ensure_put(&aux->notify_transactions, NULL, t);
+        r = set_ensure_put(&aux->notify_transactions, /* hash_ops= */ NULL, t);
         if (r < 0) {
                 (void) set_remove(t->dnssec_transactions, aux);
                 return r;
@@ -2393,7 +2371,7 @@ static int dns_transaction_request_dnssec_rr_full(DnsTransaction *t, DnsResource
 static int dns_transaction_request_dnssec_rr(DnsTransaction *t, DnsResourceKey *key) {
         assert(t);
         assert(key);
-        return dns_transaction_request_dnssec_rr_full(t, key, NULL);
+        return dns_transaction_request_dnssec_rr_full(t, key, /* ret= */ NULL);
 }
 
 static int dns_transaction_negative_trust_anchor_lookup(DnsTransaction *t, const char *name) {
@@ -2423,7 +2401,7 @@ static int dns_transaction_has_negative_answer(DnsTransaction *t) {
         /* Checks whether the answer is negative, and lacks NSEC/NSEC3
          * RRs to prove it */
 
-        r = dns_transaction_has_positive_answer(t, NULL);
+        r = dns_transaction_has_positive_answer(t, /* flags= */ NULL);
         if (r < 0)
                 return r;
         if (r > 0)
@@ -2447,11 +2425,11 @@ static int dns_transaction_is_primary_response(DnsTransaction *t, DnsResourceRec
          * i.e. either matches the question precisely or is a
          * CNAME/DNAME for it. */
 
-        r = dns_resource_key_match_rr(dns_transaction_key(t), rr, NULL);
+        r = dns_resource_key_match_rr(dns_transaction_key(t), rr, /* search_domain= */ NULL);
         if (r != 0)
                 return r;
 
-        return dns_resource_key_match_cname_or_dname(dns_transaction_key(t), rr->key, NULL);
+        return dns_resource_key_match_cname_or_dname(dns_transaction_key(t), rr->key, /* search_domain= */ NULL);
 }
 
 static bool dns_transaction_dnssec_supported(DnsTransaction *t) {
@@ -2634,7 +2612,7 @@ int dns_transaction_request_dnssec_keys(DnsTransaction *t) {
                                 return -ENOMEM;
 
                         log_debug("Requesting DS to validate transaction %" PRIu16" (%s, DNSKEY with key tag: %" PRIu16 ").",
-                                  t->id, dns_resource_key_name(rr->key), dnssec_keytag(rr, false));
+                                  t->id, dns_resource_key_name(rr->key), dnssec_keytag(rr, /* mask_revoke= */ false));
                         r = dns_transaction_request_dnssec_rr(t, ds);
                         if (r < 0)
                                 return r;
@@ -2653,7 +2631,7 @@ int dns_transaction_request_dnssec_keys(DnsTransaction *t) {
                          * this RR matches our original question,
                          * however. */
 
-                        r = dns_resource_key_match_rr(dns_transaction_key(t), rr, NULL);
+                        r = dns_resource_key_match_rr(dns_transaction_key(t), rr, /* search_domain= */ NULL);
                         if (r < 0)
                                 return r;
                         if (r == 0) {
@@ -2661,7 +2639,7 @@ int dns_transaction_request_dnssec_keys(DnsTransaction *t) {
                                  * a negative reply, and we need the SOA RR's TTL in order to cache a negative entry?
                                  * If so, we need to validate it, too. */
 
-                                r = dns_answer_match_key(t->answer, dns_transaction_key(t), NULL);
+                                r = dns_answer_match_key(t->answer, dns_transaction_key(t), /* ret_flags= */ NULL);
                                 if (r < 0)
                                         return r;
                                 if (r > 0) /* positive reply, we won't need the SOA and hence don't need to validate
@@ -2903,7 +2881,7 @@ static int dns_transaction_validate_dnskey_by_ds(DnsTransaction *t) {
                 /* If so, the DNSKEY is validated too, but only mark it authenticated if the DS verification
                  * succeeded with a known algorithm. */
                 if (r == -EOPNOTSUPP)
-                        r = dns_answer_add_extend(&t->validated_keys, item->rr, item->ifindex, item->flags, NULL);
+                        r = dns_answer_add_extend(&t->validated_keys, item->rr, item->ifindex, item->flags, /* rrsig= */ NULL);
                 else
                         r = dns_answer_add_extend(&t->validated_keys, item->rr, item->ifindex, item->flags|DNS_ANSWER_AUTHENTICATED, item->rrsig);
 
@@ -2966,7 +2944,7 @@ static int dns_transaction_requires_rrsig(DnsTransaction *t, DnsResourceRecord *
                         if (!FLAGS_SET(dt->answer_query_flags, SD_RESOLVED_AUTHENTICATED))
                                 return false;
 
-                        return dns_answer_match_key(dt->answer, dns_transaction_key(dt), NULL);
+                        return dns_answer_match_key(dt->answer, dns_transaction_key(dt), /* ret_flags= */ NULL);
                 }
 
                 /* We found nothing that proves this is safe to leave
@@ -3020,7 +2998,7 @@ static int dns_transaction_requires_rrsig(DnsTransaction *t, DnsResourceRecord *
 
                         /* We expect this to be signed when the DS record exists, and don't expect it to be
                          * signed when the DS record is proven not to exist. */
-                        return dns_answer_match_key(dt->answer, dns_transaction_key(dt), NULL);
+                        return dns_answer_match_key(dt->answer, dns_transaction_key(dt), /* ret_flags= */ NULL);
                 }
 
                 return true;
@@ -3048,7 +3026,7 @@ static int dns_transaction_requires_rrsig(DnsTransaction *t, DnsResourceRecord *
 
                         /* We expect this to be signed when the DS record exists, and don't expect it to be
                          * signed when the DS record is proven not to exist. */
-                        return dns_answer_match_key(dt->answer, dns_transaction_key(dt), NULL);
+                        return dns_answer_match_key(dt->answer, dns_transaction_key(dt), /* ret_flags= */ NULL);
                 }
 
                 return true;
@@ -3172,7 +3150,7 @@ static int dns_transaction_requires_nsec(DnsTransaction *t) {
 
                 /* We expect this to be signed when the DS record exists, and don't expect it to be signed
                  * when the DS record is proven not to exist. */
-                return dns_answer_match_key(dt->answer, dns_transaction_key(dt), NULL);
+                return dns_answer_match_key(dt->answer, dns_transaction_key(dt), /* ret_flags= */ NULL);
         }
 
         /* If in doubt, require NSEC/NSEC3 */
@@ -3238,7 +3216,7 @@ static int dns_transaction_dnskey_authenticated(DnsTransaction *t, DnsResourceRe
                                 if (!FLAGS_SET(dt->answer_query_flags, SD_RESOLVED_AUTHENTICATED))
                                         return false;
 
-                                return dns_answer_match_key(dt->answer, dns_transaction_key(dt), NULL);
+                                return dns_answer_match_key(dt->answer, dns_transaction_key(dt), /* ret_flags= */ NULL);
                         }
                 }
         }
@@ -3492,8 +3470,8 @@ static int dnssec_validate_records(
                                                 validated,
                                                 &t->answer,
                                                 rr->key,
-                                                0,
-                                                NULL);
+                                                /* or_flags= */ 0,
+                                                /* rrsig= */ NULL);
                                 if (r < 0)
                                         return r;
 
@@ -3514,7 +3492,7 @@ static int dnssec_validate_records(
 
                                         /* Downgrading is OK? If so, just consider the information unsigned */
 
-                                        r = dns_answer_move_by_key(validated, &t->answer, rr->key, 0, NULL);
+                                        r = dns_answer_move_by_key(validated, &t->answer, rr->key, /* or_flags= */ 0, /* rrsig= */ NULL);
                                         if (r < 0)
                                                 return r;
 
@@ -3539,7 +3517,7 @@ static int dnssec_validate_records(
                                 log_info("Detected RRset %s is in a private DNS zone, permitting unsigned RRs.",
                                          dns_resource_key_to_string(rr->key, s, sizeof s));
 
-                                r = dns_answer_move_by_key(validated, &t->answer, rr->key, 0, NULL);
+                                r = dns_answer_move_by_key(validated, &t->answer, rr->key, /* or_flags= */ 0, /* rrsig= */ NULL);
                                 if (r < 0)
                                         return r;
 
@@ -3556,7 +3534,7 @@ static int dnssec_validate_records(
                                  * best we can find, but do not mark it as authenticated.
                                  */
 
-                                r = dns_answer_copy_by_key(&t->validated_keys, t->answer, rr->key, 0, NULL);
+                                r = dns_answer_copy_by_key(&t->validated_keys, t->answer, rr->key, /* or_flags= */ 0, /* rrsig= */ NULL);
                                 if (r < 0)
                                         return r;
 
@@ -3567,7 +3545,7 @@ static int dnssec_validate_records(
                                         return r;
                         }
 
-                        r = dns_answer_move_by_key(validated, &t->answer, rr->key, 0, NULL);
+                        r = dns_answer_move_by_key(validated, &t->answer, rr->key, /* or_flags= */ 0, /* rrsig= */ NULL);
                         if (r < 0)
                                 return r;
 
@@ -3586,7 +3564,7 @@ static int dnssec_validate_records(
                                 /* The DNSKEY transaction was not authenticated, this means there's
                                  * no DS for this, which means it's OK if no keys are found for this signature. */
 
-                                r = dns_answer_move_by_key(validated, &t->answer, rr->key, 0, NULL);
+                                r = dns_answer_move_by_key(validated, &t->answer, rr->key, /* or_flags= */ 0, /* rrsig= */ NULL);
                                 if (r < 0)
                                         return r;
 

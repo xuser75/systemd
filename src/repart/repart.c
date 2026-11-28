@@ -20,6 +20,7 @@
 #include "blockdev-util.h"
 #include "btrfs-util.h"
 #include "build.h"
+#include "capability-util.h"
 #include "chase.h"
 #include "chattr-util.h"
 #include "conf-files.h"
@@ -52,10 +53,12 @@
 #include "io-util.h"
 #include "iso9660.h"
 #include "json-util.h"
+#include "libfido2-util.h"      /* IWYU pragma: keep */
 #include "libmount-util.h"
 #include "list.h"
 #include "loop-util.h"
 #include "main-func.h"
+#include "manifest-util.h"
 #include "mkdir.h"
 #include "mkfs-util.h"
 #include "mount-util.h"
@@ -73,6 +76,7 @@
 #include "resize-fs.h"
 #include "rm-rf.h"
 #include "set.h"
+#include "sha256.h"
 #include "sort-util.h"
 #include "specifier.h"
 #include "string-table.h"
@@ -84,10 +88,12 @@
 #include "tmpfile-util.h"
 #include "tpm2-pcr.h"
 #include "tpm2-util.h"
+#include "uapi16-manifest.h"
 #include "utf8.h"
 #include "varlink-io.systemd.Repart.h"
 #include "varlink-util.h"
 #include "verbs.h"
+#include "xattr-match.h"
 #include "xattr-util.h"
 
 /* If not configured otherwise use a minimal partition size of 10M */
@@ -104,6 +110,9 @@
 
 /* To do LUKS2 offline encryption, we need to keep some extra free space at the end of the partition. */
 #define LUKS2_METADATA_KEEP_FREE (LUKS2_METADATA_SIZE*2ULL)
+
+/* The LUKS2 binary header reserves 48 bytes for the label, including the trailing NUL byte */
+#define LUKS2_LABEL_MAX 47U
 
 /* LUKS2 default volume key size (no integrity). */
 #define VOLUME_KEY_SIZE (512ULL/8ULL)
@@ -193,6 +202,16 @@ static char *arg_tpm2_public_key_policyref = NULL;
 static uint32_t arg_tpm2_public_key_pcr_mask = 0;
 static char *arg_tpm2_pcrlock = NULL;
 static bool arg_split = false;
+static bool arg_manifest = false;
+static bool arg_manifest_gpt = false;
+static ManifestField arg_manifest_fields = _MANIFEST_FIELD_DEFAULT;
+static char *arg_manifest_private_key = NULL;
+static KeySourceType arg_manifest_private_key_source_type = OPENSSL_KEY_SOURCE_FILE;
+static char *arg_manifest_private_key_source = NULL;
+static char *arg_manifest_certificate = NULL;
+static CertificateSourceType arg_manifest_certificate_source_type = OPENSSL_CERTIFICATE_SOURCE_FILE;
+static char *arg_manifest_certificate_source = NULL;
+static XAttrMatchLists arg_match_xattr = {};
 static GptPartitionType *arg_filter_partitions = NULL;
 static size_t arg_n_filter_partitions = 0;
 static FilterPartitionsType arg_filter_partitions_type = FILTER_PARTITIONS_NONE;
@@ -229,6 +248,11 @@ STATIC_DESTRUCTOR_REGISTER(arg_private_key, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_private_key_source, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_certificate, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_certificate_source, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_manifest_private_key, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_manifest_private_key_source, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_manifest_certificate, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_manifest_certificate_source, freep);
+STATIC_DESTRUCTOR_REGISTER(arg_match_xattr, xattr_match_lists_done);
 STATIC_DESTRUCTOR_REGISTER(arg_tpm2_device, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_tpm2_device_key, freep);
 STATIC_DESTRUCTOR_REGISTER(arg_tpm2_hash_pcr_values, freep);
@@ -252,7 +276,7 @@ COMMAND(
         "systemd-repart\0",
         "Grow and add partitions to a partition table, and generate disk images (DDIs).",
         .argspec = "[DEVICE]\0",
-        .man_pages = "systemd-repart(8)\0",
+        .man_page = "systemd-repart(8)",
         .pager_flags = &arg_pager_flags,
 );
 
@@ -503,6 +527,7 @@ typedef struct Partition {
 
         uint64_t partno;
         uint64_t offset;
+        uint64_t fixed_offset; /* UINT64_MAX = auto-placed */
 
         struct fdisk_partition *current_partition;
         struct fdisk_partition *new_partition;
@@ -525,6 +550,7 @@ typedef struct Partition {
         char **exclude_files_source;
         char **exclude_files_target;
         char **make_directories;
+        char **make_mount_nodes;
         char **make_symlinks;
         OrderedHashmap *subvolumes;
         char *default_subvolume;
@@ -532,6 +558,7 @@ typedef struct Partition {
         struct iovec key;
         Tpm2PCRValue *tpm2_hash_pcr_values;
         size_t tpm2_n_hash_pcr_values;
+        char *tpm2_public_key_policyref;
         IntegrityMode integrity;
         IntegrityAlg integrity_alg;
         EncryptKDF encrypt_kdf;
@@ -559,6 +586,12 @@ typedef struct Partition {
         char *split_name_format;
         char *split_path;
 
+        char *manifest_name_format;
+        char *manifest_path;
+        bool manifest_linked;    /* Whether we created the file at manifest_path, and hence shall remove it on failure */
+        int manifest_fd;
+        char *manifest_tmp_path; /* Only set if O_TMPFILE is not available */
+
         PartitionMountPoint *mountpoints;
         size_t n_mountpoints;
 
@@ -584,6 +617,7 @@ typedef struct Partition {
 
 struct FreeArea {
         Partition *after;
+        uint64_t begin; /* Where the area starts, only used if 'after' is NULL */
         uint64_t size;
         uint64_t allocated;
 };
@@ -597,11 +631,14 @@ struct Context {
         FreeArea **free_areas;
         size_t n_free_areas;
 
-        uint64_t start, end, total;
+        uint64_t end, total;
 
         struct fdisk_context *fdisk_context;
         int fdisk_context_fd;
         uint64_t sector_size, grain_size, default_fs_sector_size;
+        sd_id128_t disk_uuid;
+
+        char *manifest_gpt_path; /* Removed again on failure, unless disarmed */
 
         sd_id128_t seed;
 
@@ -615,10 +652,21 @@ struct Context {
         bool from_scratch;
 
 #if HAVE_OPENSSL
+        /* For signing verity signature partitions */
         X509 *certificate;
         OpenSSLAskPasswordUI *ui;
         EVP_PKEY *private_key;
+
+        /* For signing UAPI.16 manifests */
+        X509 *manifest_certificate;
+        OpenSSLAskPasswordUI *manifest_ui;
+        EVP_PKEY *manifest_private_key;
 #endif
+
+        /* The "user.uapi.match_…" extended attributes to apply to the generated image files, and to record
+         * in the partition table manifest, see --match-xattr-…= */
+        Uapi16Xattr *match_xattrs;
+        size_t n_match_xattrs;
 
         bool defer_partitions_empty;
         bool defer_partitions_factory_reset;
@@ -802,7 +850,9 @@ static Partition *partition_new(Context *c) {
                 .padding_max = UINT64_MAX,
                 .partno = UINT64_MAX,
                 .offset = UINT64_MAX,
+                .fixed_offset = UINT64_MAX,
                 .copy_blocks_fd = -EBADF,
+                .manifest_fd = -EBADF,
                 .copy_blocks_offset = UINT64_MAX,
                 .copy_blocks_size = UINT64_MAX,
                 .no_auto = -1,
@@ -872,10 +922,12 @@ static Partition* partition_free(Partition *p) {
         strv_free(p->exclude_files_source);
         strv_free(p->exclude_files_target);
         strv_free(p->make_directories);
+        strv_free(p->make_mount_nodes);
         strv_free(p->make_symlinks);
         ordered_hashmap_free(p->subvolumes);
         free(p->default_subvolume);
         free(p->tpm2_hash_pcr_values);
+        free(p->tpm2_public_key_policyref);
         free(p->verity_match_key);
         free(p->compression);
         free(p->compression_level);
@@ -888,6 +940,14 @@ static Partition* partition_free(Partition *p) {
 
         free(p->split_name_format);
         unlink_and_free(p->split_path);
+
+        free(p->manifest_name_format);
+        if (p->manifest_linked)
+                unlink_and_free(p->manifest_path);
+        else
+                free(p->manifest_path);
+        safe_close(p->manifest_fd);
+        unlink_and_free(p->manifest_tmp_path);
         partition_mountpoint_free_many(p->mountpoints, p->n_mountpoints);
         p->mountpoints = NULL;
         p->n_mountpoints = 0;
@@ -920,10 +980,12 @@ static void partition_foreignize(Partition *p) {
         p->exclude_files_source = strv_free(p->exclude_files_source);
         p->exclude_files_target = strv_free(p->exclude_files_target);
         p->make_directories = strv_free(p->make_directories);
+        p->make_mount_nodes = strv_free(p->make_mount_nodes);
         p->make_symlinks = strv_free(p->make_symlinks);
         p->subvolumes = ordered_hashmap_free(p->subvolumes);
         p->default_subvolume = mfree(p->default_subvolume);
         p->tpm2_hash_pcr_values = mfree(p->tpm2_hash_pcr_values);
+        p->tpm2_public_key_policyref = mfree(p->tpm2_public_key_policyref);
         p->verity_match_key = mfree(p->verity_match_key);
         p->compression = mfree(p->compression);
         p->compression_level = mfree(p->compression_level);
@@ -1013,7 +1075,6 @@ static Context* context_new(
 
         *context = (Context) {
                 .definitions = TAKE_PTR(d),
-                .start = UINT64_MAX,
                 .end = UINT64_MAX,
                 .total = UINT64_MAX,
                 .seed = seed,
@@ -1053,18 +1114,30 @@ static Context* context_free(Context *context) {
         safe_close(context->fdisk_context_fd);
 
         safe_close(context->backing_fd);
+        unlink_and_free(context->manifest_gpt_path);
         if (context->node_is_our_file)
                 unlink_and_free(context->node);
         else
                 free(context->node);
 
 #if HAVE_OPENSSL
+        /* NB: the order matters here! Each OpenSSLAskPasswordUI installs itself as the default UI method,
+         * and openssl_ask_password_ui_free() insists it still is the default when it is freed, and then
+         * restores the previous default. Hence free them in the reverse order of their creation in
+         * context_load_keys(), i.e. the manifest key's UI before the verity key's UI. */
+        if (context->manifest_certificate)
+                sym_X509_free(context->manifest_certificate);
+        openssl_ask_password_ui_free(context->manifest_ui);
+        if (context->manifest_private_key)
+                sym_EVP_PKEY_free(context->manifest_private_key);
         if (context->certificate)
                 sym_X509_free(context->certificate);
         openssl_ask_password_ui_free(context->ui);
         if (context->private_key)
                 sym_EVP_PKEY_free(context->private_key);
 #endif
+
+        uapi16_xattr_array_free(context->match_xattrs, context->n_match_xattrs);
 
         context->link = sd_varlink_unref(context->link);
 
@@ -1078,13 +1151,17 @@ static void context_disarm_auto_removal(Context *context) {
 
         /* Make sure automatic removal of half-written artifacts is disarmed */
         context->node = mfree(context->node);
+        context->manifest_gpt_path = mfree(context->manifest_gpt_path);
 
-        LIST_FOREACH(partitions, p, context->partitions)
+        LIST_FOREACH(partitions, p, context->partitions) {
                 p->split_path = mfree(p->split_path);
+                p->manifest_path = mfree(p->manifest_path);
+        }
 }
 
 static int context_add_free_area(
                 Context *context,
+                uint64_t begin,
                 uint64_t size,
                 Partition *after) {
 
@@ -1092,6 +1169,7 @@ static int context_add_free_area(
 
         assert(context);
         assert(!after || !after->padding_area);
+        assert(after || begin != UINT64_MAX);
 
         if (!GREEDY_REALLOC(context->free_areas, context->n_free_areas + 1))
                 return -ENOMEM;
@@ -1103,6 +1181,7 @@ static int context_add_free_area(
         *a = (FreeArea) {
                 .size = size,
                 .after = after,
+                .begin = begin,
         };
 
         context->free_areas[context->n_free_areas++] = a;
@@ -1320,6 +1399,17 @@ static uint64_t partition_min_size_with_padding(const Context *context, const Pa
                 return round_up_size(p->offset + sz, context->grain_size) - p->offset;
         }
 
+        if (p->fixed_offset != UINT64_MAX) {
+                /* New partitions with a fixed offset are not necessarily aligned either, so do the same.
+                 * If the end doesn't fit into 64 bits, the partition can't fit anywhere, hence say so by
+                 * returning the maximum. */
+                uint64_t end;
+                if (!ADD_SAFE(&end, p->fixed_offset, sz) || end > UINT64_MAX - context->grain_size)
+                        return UINT64_MAX;
+
+                return round_up_size(end, context->grain_size) - p->fixed_offset;
+        }
+
         /* If this is a new partition we'll place it aligned, hence we just need to round up the required size here */
         return round_up_size(sz, context->grain_size);
 }
@@ -1417,6 +1507,22 @@ static bool context_allocate_partitions(Context *context, uint64_t *ret_largest_
                     free_area_min_end(context, context->free_areas[i]))
                         return false;
 
+        /* Partitions with a fixed offset have no freedom in where they are placed, hence allocate them
+         * first, from the free area that was set up for them when loading the partition table. */
+        LIST_FOREACH(partitions, p, context->partitions) {
+                if (p->fixed_offset == UINT64_MAX || p->dropped || PARTITION_IS_FOREIGN(p) ||
+                    PARTITION_SUPPRESSED(p) || PARTITION_EXISTS(p))
+                        continue;
+
+                assert(p->allocated_to_area);
+
+                uint64_t required = partition_min_size_with_padding(context, p);
+                if (free_area_available_for_new_partitions(context, p->allocated_to_area) < required)
+                        return false;
+
+                p->allocated_to_area->allocated += required;
+        }
+
         /* A simple first-fit algorithm. We return true if we can fit the partitions in, otherwise false. */
         LIST_FOREACH(partitions, p, context->partitions) {
                 bool fits = false;
@@ -1431,11 +1537,20 @@ static bool context_allocate_partitions(Context *context, uint64_t *ret_largest_
 
                 /* For existing partitions, we should verify that they'll actually fit */
                 if (PARTITION_EXISTS(p)) {
-                        if (p->current_size + p->current_padding < required)
+                        /* The padding after a partition is measured from the grain-aligned end of the partition,
+                         * i.e. it does not include the space between the actual end of the partition and the next
+                         * grain boundary, if the partition isn't aligned. Take that into account, so that we
+                         * don't refuse partitions that are already as large as they need to be. */
+                        assert(p->offset != UINT64_MAX);
+                        if (round_up_size(p->offset + p->current_size, context->grain_size) - p->offset + p->current_padding < required)
                                 return false; /* 😢 We won't be able to grow to the required min size! */
 
                         continue;
                 }
+
+                /* Fixed-offset partitions were already allocated above */
+                if (p->fixed_offset != UINT64_MAX)
+                        continue;
 
                 /* For new partitions, see if there's a free area big enough */
                 for (size_t i = 0; i < context->n_free_areas; i++) {
@@ -1474,7 +1589,7 @@ static bool context_unmerge_and_allocate_partitions(Context *context) {
 
                 p->suppressing_supplement = false;
 
-                if (context_allocate_partitions(context, NULL))
+                if (context_allocate_partitions(context, /* ret_largest_free_area= */ NULL))
                         return true;
 
                 p->suppressing_supplement = true;
@@ -1848,10 +1963,13 @@ static void context_place_partitions(Context *context) {
                         assert(a->after->new_padding != UINT64_MAX);
 
                         start = a->after->offset + a->after->new_size + a->after->new_padding;
+                        start = round_up_size(start, context->grain_size);
                 } else
-                        start = context->start;
+                        /* Areas not following a partition start at an explicit offset. For areas that
+                         * hold a fixed-offset partition this is exactly the offset of that partition,
+                         * which is placed first, hence don't round. */
+                        start = a->begin;
 
-                start = round_up_size(start, context->grain_size);
                 left = a->size;
 
                 LIST_FOREACH(partitions, p, context->partitions) {
@@ -1859,6 +1977,8 @@ static void context_place_partitions(Context *context) {
 
                         if (p->allocated_to_area != a)
                                 continue;
+
+                        assert(p->fixed_offset == UINT64_MAX || p->fixed_offset == start);
 
                         p->offset = start;
                         p->partno = find_unused_partno(context, p);
@@ -1908,7 +2028,7 @@ static int config_parse_type(
 
         r = gpt_partition_type_from_string(rvalue, type);
         if (r < 0)
-                return log_syntax(unit, LOG_ERR, filename, line, r, "Failed to parse partition type: %s", rvalue);
+                return log_syntax_parse_error_full(unit, filename, line, r, /* critical= */ true, lvalue, rvalue);
 
         if (arg_architecture >= 0)
                 *type = gpt_partition_type_override_architecture(*type, arg_architecture);
@@ -1937,35 +2057,61 @@ static int config_parse_label(
         /* Nota bene: the empty label is a totally valid one. Let's hence not follow our usual rule of
          * assigning the empty string to reset to default here, but really accept it as label to set. */
 
-        r = specifier_printf(rvalue, GPT_LABEL_MAX, system_and_tmp_specifier_table, arg_root, NULL, &resolved);
+        /* No length limit here: GPT limits labels in UTF-16 code units, not bytes, which
+         * gpt_label_is_valid() checks below. */
+        r = specifier_printf(rvalue, SIZE_MAX, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &resolved);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
-                           "Failed to expand specifiers in Label=, ignoring: %s", rvalue);
+                           "Failed to expand specifiers in %s=, ignoring: %s", lvalue, rvalue);
                 return 0;
         }
 
-        if (!utf8_is_valid(resolved)) {
+        if (!gpt_label_is_valid(resolved)) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0,
-                           "Partition label not valid UTF-8, ignoring: %s", rvalue);
-                return 0;
-        }
-
-        r = gpt_partition_label_valid(resolved);
-        if (r < 0) {
-                log_syntax(unit, LOG_WARNING, filename, line, r,
-                           "Failed to check if string is valid as GPT partition label, ignoring: \"%s\" (from \"%s\")",
-                           resolved, rvalue);
-                return 0;
-        }
-        if (!r) {
-                log_syntax(unit, LOG_WARNING, filename, line, 0,
-                           "Partition label too long for GPT table, ignoring: \"%s\" (from \"%s\")",
+                           "Partition label not valid UTF-8, contains control characters, or too long for GPT table, ignoring: \"%s\" (from \"%s\")",
                            resolved, rvalue);
                 return 0;
         }
 
-        free_and_replace(*label, resolved);
-        return 0;
+        return free_and_replace(*label, resolved);
+}
+
+static int config_parse_volume_label(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section,
+                unsigned section_line,
+                const char *lvalue,
+                int ltype,
+                const char *rvalue,
+                void *data,
+                void *userdata) {
+
+        _cleanup_free_ char *resolved = NULL;
+        char **label = ASSERT_PTR(data);
+        int r;
+
+        assert(rvalue);
+
+        /* Like config_parse_label(), but for the LUKS2 superblock label, which is limited in bytes, not
+         * UTF-16 code units. Again, the empty label is a valid one. */
+
+        r = specifier_printf(rvalue, LUKS2_LABEL_MAX, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &resolved);
+        if (r < 0) {
+                log_syntax(unit, LOG_WARNING, filename, line, r,
+                           "Failed to expand specifiers in %s=, or result too long for LUKS2 superblock, ignoring: %s", lvalue, rvalue);
+                return 0;
+        }
+
+        if (!string_is_safe(resolved, STRING_ALLOW_EMPTY|STRING_ALLOW_BACKSLASHES|STRING_ALLOW_QUOTES|STRING_ALLOW_GLOBS)) {
+                log_syntax(unit, LOG_WARNING, filename, line, 0,
+                           "Volume label not valid UTF-8 or contains control characters, ignoring: \"%s\" (from \"%s\")",
+                           resolved, rvalue);
+                return 0;
+        }
+
+        return free_and_replace(*label, resolved);
 }
 
 static int config_parse_weight(
@@ -1986,11 +2132,8 @@ static int config_parse_weight(
         assert(rvalue);
 
         r = safe_atou32(rvalue, &v);
-        if (r < 0) {
-                log_syntax(unit, LOG_WARNING, filename, line, r,
-                           "Failed to parse weight value, ignoring: %s", rvalue);
-                return 0;
-        }
+        if (r < 0)
+                return log_syntax_parse_error(unit, filename, line, r, lvalue, rvalue);
 
         if (v > 1000U*1000U) {
                 log_syntax(unit, LOG_WARNING, filename, line, 0,
@@ -2022,8 +2165,7 @@ static int config_parse_size4096(
 
         r = parse_size(rvalue, 1024, &parsed);
         if (r < 0)
-                return log_syntax(unit, LOG_ERR, filename, line, r,
-                                  "Failed to parse size value: %s", rvalue);
+                return log_syntax_parse_error_full(unit, filename, line, r, /* critical= */ true, lvalue, rvalue);
 
         if (ltype > 0)
                 *sz = round_up_size(parsed, 4096);
@@ -2036,6 +2178,42 @@ static int config_parse_size4096(
                 log_syntax(unit, LOG_NOTICE, filename, line, r, "Rounded %s= size %" PRIu64 " %s %" PRIu64 ", a multiple of 4096.",
                            lvalue, parsed, glyph(GLYPH_ARROW_RIGHT), *sz);
 
+        return 0;
+}
+
+static int config_parse_offset_bytes(
+                const char *unit,
+                const char *filename,
+                unsigned line,
+                const char *section,
+                unsigned section_line,
+                const char *lvalue,
+                int ltype,
+                const char *rvalue,
+                void *data,
+                void *userdata) {
+
+        uint64_t *offset = ASSERT_PTR(data), parsed;
+        int r;
+
+        assert(rvalue);
+
+        /* An empty assignment resets the offset back to the auto-placed default. */
+        if (isempty(rvalue)) {
+                *offset = UINT64_MAX;
+                return 0;
+        }
+
+        r = parse_size(rvalue, 1024, &parsed);
+        if (r < 0)
+                return log_syntax(unit, LOG_ERR, filename, line, r,
+                                  "Failed to parse offset value: %s", rvalue);
+
+        if (parsed == 0)
+                return log_syntax(unit, LOG_ERR, filename, line, SYNTHETIC_ERRNO(EINVAL),
+                                  "%s= must not be zero.", lvalue);
+
+        *offset = parsed;
         return 0;
 }
 
@@ -2058,8 +2236,7 @@ static int config_parse_block_size(
 
         r = parse_size(rvalue, 1024, &parsed);
         if (r < 0)
-                return log_syntax(unit, LOG_ERR, filename, line, r,
-                                  "Failed to parse size value: %s", rvalue);
+                return log_syntax_parse_error_full(unit, filename, line, r, /* critical= */ true, lvalue, rvalue);
 
         if (parsed < 512 || parsed > 4096)
                 return log_syntax(unit, LOG_ERR, filename, line, SYNTHETIC_ERRNO(EINVAL),
@@ -2097,8 +2274,7 @@ static int config_parse_fs_sector_size(
 
         r = parse_size(rvalue, 1024, &parsed);
         if (r < 0)
-                return log_syntax(unit, LOG_ERR, filename, line, r,
-                                  "Failed to parse size value: %s", rvalue);
+                return log_syntax_parse_error_full(unit, filename, line, r, /* critical= */ true, lvalue, rvalue);
 
         if (!ISPOWEROF2(parsed))
                 return log_syntax(unit, LOG_ERR, filename, line, SYNTHETIC_ERRNO(EINVAL),
@@ -2211,7 +2387,7 @@ static int config_parse_copy_files(
                         log_syntax(unit, LOG_WARNING, filename, line, 0, "Encountered unknown option '%s', ignoring.", word);
         }
 
-        r = specifier_printf(source, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, NULL, &resolved_source);
+        r = specifier_printf(source, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &resolved_source);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in CopyFiles= source, ignoring: %s", rvalue);
@@ -2222,7 +2398,7 @@ static int config_parse_copy_files(
         if (r < 0)
                 return 0;
 
-        r = specifier_printf(target, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, NULL, &resolved_target);
+        r = specifier_printf(target, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &resolved_target);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in CopyFiles= target, ignoring: %s", resolved_target);
@@ -2269,7 +2445,7 @@ static int config_parse_exclude_files(
         for (;;) {
                 _cleanup_free_ char *word = NULL, *resolved = NULL;
 
-                r = extract_first_word(&p, &word, NULL, EXTRACT_UNQUOTE);
+                r = extract_first_word(&p, &word, /* separators= */ NULL, EXTRACT_UNQUOTE);
                 if (r == -ENOMEM)
                         return log_oom();
                 if (r < 0) {
@@ -2279,7 +2455,7 @@ static int config_parse_exclude_files(
                 if (r == 0)
                         return 0;
 
-                r = specifier_printf(word, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, NULL, &resolved);
+                r = specifier_printf(word, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &resolved);
                 if (r < 0) {
                         log_syntax(unit, LOG_WARNING, filename, line, r,
                                    "Failed to expand specifiers in %s path, ignoring: %s", lvalue, word);
@@ -2328,7 +2504,7 @@ static int config_parse_copy_blocks(
                 return 0;
         }
 
-        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, NULL, &d);
+        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &d);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in CopyBlocks= source path, ignoring: %s", rvalue);
@@ -2364,7 +2540,7 @@ static int config_parse_make_dirs(
         for (;;) {
                 _cleanup_free_ char *word = NULL, *d = NULL;
 
-                r = extract_first_word(&p, &word, NULL, EXTRACT_UNQUOTE);
+                r = extract_first_word(&p, &word, /* separators= */ NULL, EXTRACT_UNQUOTE);
                 if (r == -ENOMEM)
                         return log_oom();
                 if (r < 0) {
@@ -2374,10 +2550,10 @@ static int config_parse_make_dirs(
                 if (r == 0)
                         return 0;
 
-                r = specifier_printf(word, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, NULL, &d);
+                r = specifier_printf(word, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &d);
                 if (r < 0) {
                         log_syntax(unit, LOG_WARNING, filename, line, r,
-                                   "Failed to expand specifiers in MakeDirectories= parameter, ignoring: %s", word);
+                                   "Failed to expand specifiers in %s= parameter, ignoring: %s", lvalue, word);
                         continue;
                 }
 
@@ -2413,7 +2589,7 @@ static int config_parse_make_symlinks(
         for (;;) {
                 _cleanup_free_ char *word = NULL, *source = NULL, *target = NULL, *resolved_source = NULL, *resolved_target = NULL;
 
-                r = extract_first_word(&p, &word, NULL, EXTRACT_UNQUOTE);
+                r = extract_first_word(&p, &word, /* separators= */ NULL, EXTRACT_UNQUOTE);
                 if (r == -ENOMEM)
                         return log_oom();
                 if (r < 0) {
@@ -2480,7 +2656,7 @@ static int config_parse_subvolumes(
                 _cleanup_free_ char *word = NULL, *path = NULL, *f = NULL, *d = NULL;
                 Subvolume *s = NULL;
 
-                r = extract_first_word(&p, &word, NULL, EXTRACT_UNQUOTE);
+                r = extract_first_word(&p, &word, /* separators= */ NULL, EXTRACT_UNQUOTE);
                 if (r == -ENOMEM)
                         return log_oom();
                 if (r < 0) {
@@ -2528,11 +2704,11 @@ static int config_parse_subvolumes(
                 if (f) {
                         BtrfsSubvolFlags flags = subvolume_flags_from_string(f);
                         if (flags == -EBADRQC) {
-                                log_syntax(unit, LOG_WARNING, filename, line, r, "Unknown subvolume flag in subvolume, ignoring: %s", f);
+                                log_syntax(unit, LOG_WARNING, filename, line, flags, "Unknown subvolume flag in subvolume, ignoring: %s", f);
                                 continue;
                         }
                         if (flags < 0) {
-                                log_syntax(unit, LOG_WARNING, filename, line, r, "Failed to parse subvolume flags, ignoring: %s", f);
+                                log_syntax(unit, LOG_WARNING, filename, line, flags, "Failed to parse subvolume flags, ignoring: %s", f);
                                 continue;
                         }
 
@@ -2562,7 +2738,7 @@ static int config_parse_default_subvolume(
                 return 0;
         }
 
-        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, NULL, &p);
+        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, arg_root, /* userdata= */ NULL, &p);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in DefaultSubvolume= parameter, ignoring: %s", rvalue);
@@ -2596,11 +2772,8 @@ static int config_parse_gpt_flags(
         assert(rvalue);
 
         r = safe_atou64(rvalue, gpt_flags);
-        if (r < 0) {
-                log_syntax(unit, LOG_WARNING, filename, line, r,
-                           "Failed to parse Flags= value, ignoring: %s", rvalue);
-                return 0;
-        }
+        if (r < 0)
+                return log_syntax_parse_error(unit, filename, line, r, lvalue, rvalue);
 
         return 0;
 }
@@ -2633,10 +2806,8 @@ static int config_parse_uuid(
         }
 
         r = sd_id128_from_string(rvalue, &partition->new_uuid);
-        if (r < 0) {
-                log_syntax(unit, LOG_WARNING, filename, line, r, "Failed to parse 128-bit ID/UUID, ignoring: %s", rvalue);
-                return 0;
-        }
+        if (r < 0)
+                return log_syntax_parse_error(unit, filename, line, r, lvalue, rvalue);
 
         partition->new_uuid_is_set = true;
 
@@ -2823,11 +2994,8 @@ static int config_parse_encrypt_add_token(
         /* Extract only type and source; leave the rest of q as the value verbatim.
          * This allows ':' in the value (e.g. file paths containing colons). */
         r = extract_many_words(&q, ":", EXTRACT_DONT_COALESCE_SEPARATORS, &type, &source);
-        if (r == -ENOMEM)
-                return log_oom();
         if (r < 0)
-                return log_syntax(unit, LOG_ERR, filename, line, r,
-                                  "Failed to parse %s=: %s", lvalue, rvalue);
+                return log_syntax_parse_error_full(unit, filename, line, r, /* critical= */ true, lvalue, rvalue);
         if (r < 1)
                 return log_syntax(unit, LOG_ERR, filename, line, SYNTHETIC_ERRNO(EINVAL),
                                   "%s= requires at least a token type name.", lvalue);
@@ -2893,7 +3061,7 @@ static int config_parse_encrypt_add_token(
                         return log_syntax(unit, LOG_ERR, filename, line, SYNTHETIC_ERRNO(EINVAL),
                                           "Unknown source '%s' in %s=, expected 'file' or 'data'.", source, lvalue);
 
-                r = sd_json_parse(json_text, SD_JSON_PARSE_MUST_BE_OBJECT, &extra, NULL, NULL);
+                r = sd_json_parse(json_text, SD_JSON_PARSE_MUST_BE_OBJECT, &extra, /* reterr_line= */ NULL, /* reterr_column= */ NULL);
                 if (r < 0)
                         return log_syntax(unit, LOG_ERR, filename, line, r,
                                           "Token data in %s= is not a valid JSON object: %m", lvalue);
@@ -3042,6 +3210,7 @@ static bool partition_needs_populate(const Partition *p) {
 
         return p->n_copy_files > 0 ||
                 !strv_isempty(p->make_directories) ||
+                !strv_isempty(p->make_mount_nodes) ||
                 !strv_isempty(p->make_symlinks) ||
                 partition_add_validatefs(p) ||
                 (p->suppressing_supplement && partition_needs_populate(p->supplemented_by));
@@ -3120,7 +3289,7 @@ static int partition_read_definition(
         ConfigTableItem table[] = {
                 { "Partition", "Type",                     config_parse_type,              0,                                  &p->type                    },
                 { "Partition", "Label",                    config_parse_label,             0,                                  &p->new_label               },
-                { "Partition", "VolumeLabel",              config_parse_label,             0,                                  &p->new_volume_label        },
+                { "Partition", "VolumeLabel",              config_parse_volume_label,      0,                                  &p->new_volume_label        },
                 { "Partition", "UUID",                     config_parse_uuid,              0,                                  p                           },
                 { "Partition", "Priority",                 config_parse_int32,             0,                                  &p->priority                },
                 { "Partition", "Weight",                   config_parse_weight,            0,                                  &p->weight                  },
@@ -3129,6 +3298,7 @@ static int partition_read_definition(
                 { "Partition", "SizeMaxBytes",             config_parse_size4096,         -1,                                  &p->size_max                },
                 { "Partition", "PaddingMinBytes",          config_parse_size4096,          1,                                  &p->padding_min             },
                 { "Partition", "PaddingMaxBytes",          config_parse_size4096,         -1,                                  &p->padding_max             },
+                { "Partition", "FixedOffsetBytes",         config_parse_offset_bytes,      0,                                  &p->fixed_offset            },
                 { "Partition", "FactoryReset",             config_parse_bool,              0,                                  &p->factory_reset           },
                 { "Partition", "CopyBlocks",               config_parse_copy_blocks,       0,                                  p                           },
                 { "Partition", "Format",                   config_parse_fstype,            0,                                  &p->format                  },
@@ -3136,6 +3306,7 @@ static int partition_read_definition(
                 { "Partition", "ExcludeFiles",             config_parse_exclude_files,     0,                                  &p->exclude_files_source    },
                 { "Partition", "ExcludeFilesTarget",       config_parse_exclude_files,     0,                                  &p->exclude_files_target    },
                 { "Partition", "MakeDirectories",          config_parse_make_dirs,         0,                                  &p->make_directories        },
+                { "Partition", "MakeMountNodes",            config_parse_make_dirs,         0,                                  &p->make_mount_nodes        },
                 { "Partition", "MakeSymlinks",             config_parse_make_symlinks,     0,                                  &p->make_symlinks           },
                 { "Partition", "Encrypt",                  config_parse_encrypt,           0,                                  &p->encrypt                 },
                 { "Partition", "Verity",                   config_parse_verity,            0,                                  &p->verity                  },
@@ -3145,6 +3316,7 @@ static int partition_read_definition(
                 { "Partition", "NoAuto",                   config_parse_tristate,          0,                                  &p->no_auto                 },
                 { "Partition", "GrowFileSystem",           config_parse_tristate,          0,                                  &p->growfs                  },
                 { "Partition", "SplitName",                config_parse_string,            0,                                  &p->split_name_format       },
+                { "Partition", "ManifestName",             config_parse_string,            0,                                  &p->manifest_name_format    },
                 { "Partition", "Minimize",                 config_parse_minimize,          0,                                  &p->minimize                },
                 { "Partition", "Subvolumes",               config_parse_subvolumes,        0,                                  &p->subvolumes              },
                 { "Partition", "DefaultSubvolume",         config_parse_default_subvolume, 0,                                  &p->default_subvolume       },
@@ -3154,6 +3326,7 @@ static int partition_read_definition(
                 { "Partition", "EncryptedVolume",          config_parse_encrypted_volume,  0,                                  p                           },
                 { "Partition", "EncryptAddToken",          config_parse_encrypt_add_token, 0,                                  p                           },
                 { "Partition", "TPM2PCRs",                 config_parse_tpm2_pcrs,         0,                                  p                           },
+                { "Partition", "TPM2PublicKeyPolicyRef",   config_parse_string,            CONFIG_PARSE_STRING_SAFE,           &p->tpm2_public_key_policyref },
                 { "Partition", "KeyFile",                  config_parse_key_file,          0,                                  p                           },
                 { "Partition", "Integrity",                config_parse_integrity,         0,                                  &p->integrity               },
                 { "Partition", "IntegrityAlgorithm",       config_parse_integrity_alg,     0,                                  &p->integrity_alg           },
@@ -3212,13 +3385,25 @@ static int partition_read_definition(
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
                                   "Type= not defined, refusing.");
 
+        STRV_FOREACH(a, p->make_mount_nodes) {
+                if (empty_or_root(*a))
+                        return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
+                                          "MakeMountNodes= may not be used for the root directory, refusing.");
+
+                /* A mount node must be empty, hence refuse mount nodes below other mount nodes */
+                STRV_FOREACH(b, p->make_mount_nodes)
+                        if (a != b && path_startswith(*a, *b))
+                                return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
+                                                  "MakeMountNodes= path '%s' is located below '%s', refusing.", *a, *b);
+        }
+
         if ((p->copy_blocks_path || p->copy_blocks_auto) && (p->format || partition_needs_populate(p)))
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
-                                  "Format=/CopyFiles=/MakeDirectories=/MakeSymlinks= and CopyBlocks= cannot be combined, refusing.");
+                                  "Format=/CopyFiles=/MakeDirectories=/MakeMountNodes=/MakeSymlinks= and CopyBlocks= cannot be combined, refusing.");
 
         if (p->block_device_replace && (p->format || partition_needs_populate(p)))
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
-                                  "Format=/CopyFiles=/MakeDirectories=/MakeSymlinks= and BlockDeviceReplace= cannot be combined, refusing.");
+                                  "Format=/CopyFiles=/MakeDirectories=/MakeMountNodes=/MakeSymlinks= and BlockDeviceReplace= cannot be combined, refusing.");
 
         if ((p->copy_blocks_path || p->copy_blocks_auto) && p->block_device_replace)
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
@@ -3227,6 +3412,14 @@ static int partition_read_definition(
         if (p->block_device_replace && arg_offline == 1)
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
                                   "BlockDeviceReplace= is incompatible with --offline=yes, refusing.");
+
+        if (p->fixed_offset != UINT64_MAX && p->priority != 0)
+                return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
+                                  "FixedOffsetBytes= and Priority= cannot be combined, refusing.");
+
+        if (p->fixed_offset != UINT64_MAX && p->supplement_for_name)
+                return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
+                                  "FixedOffsetBytes= and SupplementFor= cannot be combined, refusing.");
 
         if (p->volume_name && !filename_is_valid(p->volume_name))
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
@@ -3246,7 +3439,7 @@ static int partition_read_definition(
 
         if (partition_needs_populate(p) && streq_ptr(p->format, "swap"))
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
-                                  "Format=swap and CopyFiles=/MakeDirectories=/MakeSymlinks= cannot be combined, refusing.");
+                                  "Format=swap and CopyFiles=/MakeDirectories=/MakeMountNodes=/MakeSymlinks= cannot be combined, refusing.");
 
         if (!p->format) {
                 const char *format = NULL;
@@ -3291,7 +3484,7 @@ static int partition_read_definition(
 
         if (partition_needs_populate(p) && !mkfs_supports_root_option(p->format) && geteuid() != 0)
                 return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EPERM),
-                                  "Need to be root to populate %s filesystems with CopyFiles=/MakeDirectories=/MakeSymlinks=.",
+                                  "Need to be root to populate %s filesystems with CopyFiles=/MakeDirectories=/MakeMountNodes=/MakeSymlinks=.",
                                   p->format);
 
         if (p->format && fstype_is_ro(p->format) && !partition_needs_populate(p))
@@ -3317,7 +3510,7 @@ static int partition_read_definition(
         if (IN_SET(p->verity, VERITY_HASH, VERITY_SIG)) {
                 if (p->format || partition_needs_populate(p))
                         return log_syntax(NULL, LOG_ERR, path, 1, SYNTHETIC_ERRNO(EINVAL),
-                                          "CopyFiles=/Format=/MakeDirectories=/MakeSymlinks= cannot be used with Verity=%s.",
+                                          "CopyFiles=/Format=/MakeDirectories=/MakeMountNodes=/MakeSymlinks= cannot be used with Verity=%s.",
                                           verity_mode_to_string(p->verity));
 
                 /* Later we check that the same CopyBlocks= type (auto vs path) is used for the entire verity set.
@@ -3394,6 +3587,15 @@ static int partition_read_definition(
         } else if (streq(p->split_name_format, "-"))
                 p->split_name_format = mfree(p->split_name_format);
 
+        if (!p->manifest_name_format) {
+                char *s = strdup("%t");
+                if (!s)
+                        return log_oom();
+
+                p->manifest_name_format = s;
+        } else if (streq(p->manifest_name_format, "-"))
+                p->manifest_name_format = mfree(p->manifest_name_format);
+
         r = partition_finalize_fstype(p, path);
         if (r < 0)
                 return r;
@@ -3451,9 +3653,9 @@ static int context_open_and_lock_backing_fd(const char *node, int operation, int
         if (*backing_fd >= 0)
                 return 0;
 
-        fd = open(node, mode|O_CLOEXEC);
+        fd = xopenat(AT_FDCWD, node, mode);
         if (fd < 0)
-                return log_error_errno(errno, "Failed to open device '%s': %m", node);
+                return log_error_errno(fd, "Failed to open device '%s': %m", node);
 
         /* Tell udev not to interfere while we are processing the device */
         if (flock(fd, operation) < 0)
@@ -3643,6 +3845,10 @@ static int context_copy_from_one(Context *context, const char *src) {
 
                 np->split_name_format = strdup("%t");
                 if (!np->split_name_format)
+                        return log_oom();
+
+                np->manifest_name_format = strdup("%t");
+                if (!np->manifest_name_format)
                         return log_oom();
 
                 /* Pass grain size of 1 to disable rounding by grain as we don't know the grain size
@@ -3886,6 +4092,10 @@ static int context_read_definitions(Context *context) {
                         return log_syntax(NULL, LOG_ERR, p->definition_path, 1, SYNTHETIC_ERRNO(EINVAL),
                                           "SupplementFor= target uses CopyBlocks=/Encrypt=/Verity=");
 
+                if (tgt->fixed_offset != UINT64_MAX)
+                        return log_syntax(NULL, LOG_ERR, p->definition_path, 1, SYNTHETIC_ERRNO(EINVAL),
+                                          "SupplementFor= target uses FixedOffsetBytes=, refusing.");
+
                 if (!check_cross_def_ranges_valid(p->size_min, p->size_max, tgt->size_min, tgt->size_max))
                         return log_syntax(NULL, LOG_ERR, p->definition_path, 1, SYNTHETIC_ERRNO(EINVAL),
                                           "SizeMinBytes= larger than SizeMaxBytes= when merged with SupplementFor= target.");
@@ -3900,39 +4110,6 @@ static int context_read_definitions(Context *context) {
         }
 
         return 0;
-}
-
-static int fdisk_ask_cb(struct fdisk_context *c, struct fdisk_ask *ask, void *data) {
-        _cleanup_free_ char *ids = NULL;
-        int r;
-
-        if (sym_fdisk_ask_get_type(ask) != FDISK_ASKTYPE_STRING)
-                return -EINVAL;
-
-        ids = new(char, SD_ID128_UUID_STRING_MAX);
-        if (!ids)
-                return -ENOMEM;
-
-        r = sym_fdisk_ask_string_set_result(ask, sd_id128_to_uuid_string(*(sd_id128_t*) data, ids));
-        if (r < 0)
-                return r;
-
-        TAKE_PTR(ids);
-        return 0;
-}
-
-static int fdisk_set_disklabel_id_by_uuid(struct fdisk_context *c, sd_id128_t id) {
-        int r;
-
-        r = sym_fdisk_set_ask(c, fdisk_ask_cb, &id);
-        if (r < 0)
-                return r;
-
-        r = sym_fdisk_set_disklabel_id(c);
-        if (r < 0)
-                return r;
-
-        return sym_fdisk_set_ask(c, NULL, NULL);
 }
 
 static int derive_uuid(sd_id128_t base, const char *token, sd_id128_t *ret) {
@@ -3976,16 +4153,125 @@ static int context_open_mode(Context *context) {
         return ASSERT_PTR(context)->dry_run ? O_RDONLY : O_RDWR;
 }
 
+static int context_scan_fixed_partitions(
+                Context *context,
+                unsigned long secsz,
+                uint64_t *ret_fixed_region_begin) {
+
+        uint64_t fixed_region_begin = UINT64_MAX;
+
+        assert(context);
+        assert(ret_fixed_region_begin);
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                if (p->fixed_offset == UINT64_MAX)
+                        continue;
+                if (p->dropped || PARTITION_IS_FOREIGN(p) || PARTITION_SUPPRESSED(p))
+                        continue;
+
+                if (p->fixed_offset % secsz != 0)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "FixedOffsetBytes= value %" PRIu64 " for partition %s is not a "
+                                               "multiple of the sector size %lu, refusing.",
+                                               p->fixed_offset, p->definition_path, secsz);
+
+                fixed_region_begin = MIN(fixed_region_begin, p->fixed_offset);
+        }
+
+        *ret_fixed_region_begin = fixed_region_begin;
+        return 0;
+}
+
+static int partition_compare_fixed_offset(Partition *const *a, Partition *const *b) {
+        assert(a);
+        assert(b);
+
+        return CMP((*a)->fixed_offset, (*b)->fixed_offset);
+}
+
+static int context_add_initial_free_areas(
+                Context *context,
+                uint64_t first_lba,
+                uint64_t end,
+                uint64_t grain_size) {
+
+        _cleanup_free_ Partition **fixed = NULL;
+        size_t n_fixed = 0;
+        uint64_t cursor;
+        int r;
+
+        assert(context);
+
+        /* Adds the free areas covering the space in front of the first existing partition (or the whole
+         * disk, if there are none). New partitions with a fixed offset are allocated from this space too:
+         * the space is split at their offsets, so that each of them is the first partition of its own
+         * free area, and everything not used by them remains available to the other partitions. */
+
+        fixed = new(Partition*, MAX(context->n_partitions, (size_t) 1));
+        if (!fixed)
+                return log_oom();
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                if (p->fixed_offset == UINT64_MAX || p->dropped || PARTITION_IS_FOREIGN(p) || PARTITION_SUPPRESSED(p))
+                        continue;
+
+                if (PARTITION_EXISTS(p)) {
+                        if (p->offset != p->fixed_offset)
+                                log_warning("Partition %s has FixedOffsetBytes= set to %" PRIu64
+                                            " but already exists at offset %" PRIu64 ", ignoring.",
+                                            p->definition_path, p->fixed_offset, p->offset);
+                        continue;
+                }
+
+                if (p->fixed_offset < first_lba)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "Partition %s has FixedOffsetBytes= set to %" PRIu64 ", which is below "
+                                               "the first usable LBA of the existing partition table (%" PRIu64 "), refusing.",
+                                               p->definition_path, p->fixed_offset, first_lba);
+
+                fixed[n_fixed++] = p;
+        }
+
+        typesafe_qsort(fixed, n_fixed, partition_compare_fixed_offset);
+
+        cursor = round_up_size(first_lba, grain_size);
+
+        /* Space in front of the first fixed offset is just a regular free area */
+        if (n_fixed > 0) {
+                uint64_t until = round_down_size(fixed[0]->fixed_offset, grain_size);
+
+                if (until > cursor) {
+                        r = context_add_free_area(context, cursor, until - cursor, /* after= */ NULL);
+                        if (r < 0)
+                                return r;
+                }
+        } else if (end > cursor)
+                return context_add_free_area(context, cursor, end - cursor, /* after= */ NULL);
+
+        for (size_t i = 0; i < n_fixed; i++) {
+                Partition *p = fixed[i];
+                uint64_t until = i + 1 < n_fixed ? round_down_size(fixed[i+1]->fixed_offset, grain_size) : end;
+
+                /* The area starts exactly at the offset of the partition, it is not grain-aligned. */
+                r = context_add_free_area(context, p->fixed_offset, LESS_BY(until, p->fixed_offset), /* after= */ NULL);
+                if (r < 0)
+                        return r;
+
+                p->allocated_to_area = context->free_areas[context->n_free_areas - 1];
+        }
+
+        return 0;
+}
+
 static int context_load_partition_table(Context *context) {
         _cleanup_close_ int fd = -EBADF;
         _cleanup_(fdisk_unref_contextp) struct fdisk_context *c = NULL;
         _cleanup_(fdisk_unref_tablep) struct fdisk_table *t = NULL;
         uint64_t left_boundary = UINT64_MAX, first_lba, last_lba, nsectors;
-        _cleanup_free_ char *disk_uuid_string = NULL;
         bool from_scratch = false;
         sd_id128_t disk_uuid;
         size_t n_partitions;
-        uint64_t grainsz, fs_secsz = DEFAULT_FILESYSTEM_SECTOR_SIZE;
+        uint64_t grainsz, fs_secsz = DEFAULT_FILESYSTEM_SECTOR_SIZE, fixed_region_begin = UINT64_MAX;
         int r;
 
         assert(context);
@@ -3993,7 +4279,6 @@ static int context_load_partition_table(Context *context) {
         assert(!context->fdisk_context);
         assert(context->fdisk_context_fd < 0);
         assert(!context->free_areas);
-        assert(context->start == UINT64_MAX);
         assert(context->end == UINT64_MAX);
         assert(context->total == UINT64_MAX);
 
@@ -4045,9 +4330,9 @@ static int context_load_partition_table(Context *context) {
                 return log_error_errno(r, "Failed to set sector size: %m");
 
         if (context->backing_fd < 0) {
-                fd = open(context->node, context_open_mode(context)|O_CLOEXEC);
+                fd = xopenat(AT_FDCWD, context->node, context_open_mode(context));
                 if (fd < 0)
-                        return log_error_errno(errno, "Failed to open backing node '%s': %m", context->node);
+                        return log_error_errno(fd, "Failed to open backing node '%s': %m", context->node);
         }
         r = sym_fdisk_assign_device_by_fd(
                         c,
@@ -4107,6 +4392,12 @@ static int context_load_partition_table(Context *context) {
 
         log_debug("Sector size of device is %lu bytes. Using default filesystem sector size of %" PRIu64 " and grain size of %" PRIu64 ".", secsz, fs_secsz, grainsz);
 
+        /* Scan for partitions with FixedOffsetBytes= so we can configure libfdisk before creating
+         * the GPT label (first_usable_lba is baked in at fdisk_create_disklabel time). */
+        r = context_scan_fixed_partitions(context, secsz, &fixed_region_begin);
+        if (r < 0)
+                return r;
+
         switch (context->empty) {
 
         case EMPTY_REFUSE:
@@ -4151,36 +4442,72 @@ static int context_load_partition_table(Context *context) {
         }
 
         if (from_scratch) {
+                /* Lower first_lba before creating the GPT so libfdisk initializes
+                 * first_usable_lba in the GPT header correctly. */
+                if (fixed_region_begin != UINT64_MAX) {
+                        fdisk_sector_t cur = sym_fdisk_get_first_lba(c);
+                        fdisk_sector_t want = fixed_region_begin / secsz;
+
+                        /* The minimum safe first usable LBA is just past the GPT header and
+                         * partition entry array: LBA 0 = PMBR, LBA 1 = GPT header,
+                         * LBA 2..33 = 128 partition entries × 128 bytes on a 512-byte disk. */
+                        fdisk_sector_t gpt_min = 2 + DIV_ROUND_UP(128U * 128U, secsz);
+                        if (want < gpt_min)
+                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                                       "FixedOffsetBytes= value %" PRIu64 " for a partition falls "
+                                                       "within the GPT metadata area (below offset %" PRIu64 "), refusing.",
+                                                       fixed_region_begin, (uint64_t) gpt_min * secsz);
+
+                        if (want < cur) {
+                                sym_fdisk_set_first_lba(c, want);
+                                log_debug("Lowered first LBA from %" PRIu64 " to %" PRIu64
+                                          " to accommodate fixed-offset partition.",
+                                          cur, want);
+                        }
+                        /* last_lba is set to the end of the disk by libfdisk and does not need
+                         * raising. Fixed-offset partitions that exceed the disk bounds are rejected
+                         * when the initial free areas are set up. */
+                }
+
                 r = sym_fdisk_create_disklabel(c, "gpt");
                 if (r < 0)
                         return log_error_errno(r, "Failed to create GPT disk label: %m");
+
+                /* If the device already had a label, libfdisk resets the first LBA when creating the new
+                 * one, discarding the lowered value from above. There is no way to carry it over, hence
+                 * refuse instead of failing later with a misleading error. */
+                if (fixed_region_begin != UINT64_MAX &&
+                    sym_fdisk_get_first_lba(c) > fixed_region_begin / secsz)
+                        return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                               "FixedOffsetBytes= value %" PRIu64 " is below the default first usable offset, "
+                                               "which cannot be lowered while replacing the existing partition table of %s. "
+                                               "Use a blank device or --empty=create instead.",
+                                               fixed_region_begin, context->node);
 
                 r = derive_uuid(context->seed, "disk-uuid", &disk_uuid);
                 if (r < 0)
                         return log_error_errno(r, "Failed to acquire disk GPT uuid: %m");
 
-                r = fdisk_set_disklabel_id_by_uuid(c, disk_uuid);
+                r = fdisk_set_disklabel_id_as_id128(c, disk_uuid);
                 if (r < 0)
                         return log_error_errno(r, "Failed to set GPT disk label: %m");
 
                 goto add_initial_free_area;
         }
 
-        r = sym_fdisk_get_disklabel_id(c, &disk_uuid_string);
+        r = fdisk_get_disklabel_id_as_id128(c, &disk_uuid);
         if (r < 0)
                 return log_error_errno(r, "Failed to get current GPT disk label UUID: %m");
 
-        r = id128_from_string_nonzero(disk_uuid_string, &disk_uuid);
-        if (r == -ENXIO) {
+        if (sd_id128_is_null(disk_uuid)) {
                 r = derive_uuid(context->seed, "disk-uuid", &disk_uuid);
                 if (r < 0)
                         return log_error_errno(r, "Failed to acquire disk GPT uuid: %m");
 
-                r = sym_fdisk_set_disklabel_id(c);
+                r = fdisk_set_disklabel_id_as_id128(c, disk_uuid);
                 if (r < 0)
                         return log_error_errno(r, "Failed to set GPT disk label: %m");
-        } else if (r < 0)
-                return log_error_errno(r, "Failed to parse current GPT disk label UUID: %m");
+        }
 
         r = sym_fdisk_get_partitions(c, &t);
         if (r < 0)
@@ -4267,7 +4594,7 @@ static int context_load_partition_table(Context *context) {
                                         return r;
 
                                 if (pp->current_padding > 0) {
-                                        r = context_add_free_area(context, pp->current_padding, pp);
+                                        r = context_add_free_area(context, /* begin= */ UINT64_MAX, pp->current_padding, pp);
                                         if (r < 0)
                                                 return r;
                                 }
@@ -4315,7 +4642,7 @@ static int context_load_partition_table(Context *context) {
                                 return r;
 
                         if (np->current_padding > 0) {
-                                r = context_add_free_area(context, np->current_padding, np);
+                                r = context_add_free_area(context, /* begin= */ UINT64_MAX, np->current_padding, np);
                                 if (r < 0)
                                         return r;
                         }
@@ -4346,35 +4673,21 @@ add_initial_free_area:
 
         assert(last_lba >= first_lba);
 
-        if (left_boundary == UINT64_MAX) {
-                /* No partitions at all? Then the whole disk is up for grabs. */
+        assert(left_boundary == UINT64_MAX || left_boundary >= first_lba);
 
-                first_lba = round_up_size(first_lba, grainsz);
-                last_lba = round_down_size(last_lba, grainsz);
+        /* Add the space in front of the first existing partition, or the whole disk if there are none */
+        r = context_add_initial_free_areas(
+                        context,
+                        first_lba,
+                        round_down_size(left_boundary != UINT64_MAX ? left_boundary : last_lba, grainsz),
+                        grainsz);
+        if (r < 0)
+                return r;
 
-                if (last_lba > first_lba) {
-                        r = context_add_free_area(context, last_lba - first_lba, NULL);
-                        if (r < 0)
-                                return r;
-                }
-        } else {
-                /* Add space left of first partition */
-                assert(left_boundary >= first_lba);
-
-                first_lba = round_up_size(first_lba, grainsz);
-                left_boundary = round_down_size(left_boundary, grainsz);
-                last_lba = round_down_size(last_lba, grainsz);
-
-                if (left_boundary > first_lba) {
-                        r = context_add_free_area(context, left_boundary - first_lba, NULL);
-                        if (r < 0)
-                                return r;
-                }
-        }
-
-        context->start = first_lba;
+        last_lba = round_down_size(last_lba, grainsz);
         context->end = last_lba;
         context->total = nsectors;
+        context->disk_uuid = disk_uuid;
         context->sector_size = secsz;
         context->default_fs_sector_size = fs_secsz;
         context->grain_size = grainsz;
@@ -4428,9 +4741,9 @@ static void context_unload_partition_table(Context *context) {
                         p->supplement_for->suppressing_supplement = true;
         }
 
-        context->start = UINT64_MAX;
         context->end = UINT64_MAX;
         context->total = UINT64_MAX;
+        context->disk_uuid = SD_ID128_NULL;
 
         if (context->fdisk_context) {
                 sym_fdisk_unref_context(context->fdisk_context);
@@ -4481,20 +4794,31 @@ static int volume_label(const Partition *p, char **ret) {
         assert(p);
         assert(ret);
 
-        if (p->new_volume_label)
-                return strdup_to(ret, p->new_volume_label);
+        if (p->new_volume_label) {
+                if (strdup_to(ret, p->new_volume_label) < 0)
+                        return log_oom();
+
+                return 0;
+        }
 
         const char *e = partition_label(p);
         if (!e)
-                return -ENODATA;
+                return log_error_errno(SYNTHETIC_ERRNO(ENODATA), "Partition has no label, cannot generate volume label.");
 
         /* Let's prefix "luks-" for the label string used for LUKS superblocks. We do this so that the
          * /dev/disk/by-label/ symlink to the LUKS volume and the file system inside it do not clash */
-        char *j = strjoin("luks-", e);
+        _cleanup_free_ char *j = strjoin("luks-", e);
         if (!j)
-                return -ENOMEM;
+                return log_oom();
 
-        *ret = j;
+        /* GPT labels are limited in UTF-16 code units, hence a label with multibyte characters might be
+         * longer in UTF-8 than what fits into the LUKS2 superblock. */
+        if (strlen(j) > LUKS2_LABEL_MAX)
+                return log_error_errno(SYNTHETIC_ERRNO(ENAMETOOLONG),
+                                       "Volume label '%s' derived from partition label exceeds LUKS2 limit of %u bytes, please set VolumeLabel= explicitly.",
+                                       j, LUKS2_LABEL_MAX);
+
+        *ret = TAKE_PTR(j);
         return 0;
 }
 
@@ -4502,8 +4826,8 @@ static int context_dump_partitions(Context *context) {
         _cleanup_(table_unrefp) Table *t = NULL;
         uint64_t sum_padding = 0, sum_size = 0;
         int r;
-        const size_t roothash_col = 14, dropin_files_col = 15, split_path_col = 16;
-        bool has_roothash = false, has_dropin_files = false, has_split_path = false;
+        const size_t roothash_col = 14, dropin_files_col = 15, split_path_col = 16, manifest_path_col = 17;
+        bool has_roothash = false, has_dropin_files = false, has_split_path = false, has_manifest_path = false;
 
         if (context->n_partitions == 0 && !sd_json_format_enabled(arg_json_format_flags)) {
                 log_info("Empty partition table.");
@@ -4526,7 +4850,8 @@ static int context_dump_partitions(Context *context) {
                       "activity",
                       "roothash",
                       "drop-in files",
-                      "split path");
+                      "split path",
+                      "manifest path");
         if (!t)
                 return log_oom();
 
@@ -4541,21 +4866,21 @@ static int context_dump_partitions(Context *context) {
                 if (!sd_json_format_enabled(arg_json_format_flags))
                         (void) table_set_display(t, (size_t) 0, (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 4,
                                                     (size_t) 8, (size_t) 9, (size_t) 12, roothash_col, dropin_files_col,
-                                                    split_path_col);
+                                                    split_path_col, manifest_path_col);
                 else
                         (void) table_set_display(t, (size_t) 0, (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 4,
                                                     (size_t) 5, (size_t) 6, (size_t) 7, (size_t) 8, (size_t) 10,
                                                     (size_t) 11, (size_t) 13, roothash_col, dropin_files_col,
-                                                    split_path_col);
+                                                    split_path_col, manifest_path_col);
         }
 
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 3), 100);
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 6), 100);
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 7), 100);
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 8), 100);
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 9), 100);
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 11), 100);
-        (void) table_set_align_percent(t, table_get_cell(t, 0, 12), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 3), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 6), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 7), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 8), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 9), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 11), 100);
+        (void) table_set_align_percent(t, table_get_cell(t, /* row= */ 0, 12), 100);
 
         size_t n_partitions = 0;
         LIST_FOREACH(partitions, p, context->partitions) {
@@ -4623,13 +4948,15 @@ static int context_dump_partitions(Context *context) {
                                 TABLE_STRING, activity ?: "unchanged",
                                 TABLE_STRING, rh,
                                 TABLE_STRV, p->drop_in_files,
-                                TABLE_STRING, empty_to_null(p->split_path) ?: "-");
+                                TABLE_STRING, empty_to_null(p->split_path) ?: "-",
+                                TABLE_STRING, empty_to_null(p->manifest_path) ?: "-");
                 if (r < 0)
                         return table_log_add_error(r);
 
                 has_roothash = has_roothash || !isempty(rh);
                 has_dropin_files = has_dropin_files || !strv_isempty(p->drop_in_files);
                 has_split_path = has_split_path || !isempty(p->split_path);
+                has_manifest_path = has_manifest_path || !isempty(p->manifest_path);
         }
 
         if (!sd_json_format_enabled(arg_json_format_flags) && (sum_padding > 0 || sum_size > 0)) {
@@ -4656,6 +4983,7 @@ static int context_dump_partitions(Context *context) {
                                 TABLE_EMPTY,
                                 TABLE_EMPTY,
                                 TABLE_EMPTY,
+                                TABLE_EMPTY,
                                 TABLE_EMPTY);
                 if (r < 0)
                         return table_log_add_error(r);
@@ -4675,6 +5003,12 @@ static int context_dump_partitions(Context *context) {
 
         if (!has_split_path) {
                 r = table_hide_column_from_display(t, split_path_col);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to set columns to display: %m");
+        }
+
+        if (!has_manifest_path) {
+                r = table_hide_column_from_display(t, manifest_path_col);
                 if (r < 0)
                         return log_error_errno(r, "Failed to set columns to display: %m");
         }
@@ -4975,9 +5309,9 @@ static int context_wipe_range(Context *context, uint64_t offset, uint64_t size) 
                 return log_error_errno(errno ?: SYNTHETIC_ERRNO(EIO), "Failed to allocate device probe for wiping.");
 
         errno = 0;
-        if (sym_blkid_probe_enable_superblocks(probe, true) < 0 ||
+        if (sym_blkid_probe_enable_superblocks(probe, /* enable= */ true) < 0 ||
             sym_blkid_probe_set_superblocks_flags(probe, BLKID_SUBLKS_MAGIC|BLKID_SUBLKS_BADCSUM) < 0 ||
-            sym_blkid_probe_enable_partitions(probe, true) < 0 ||
+            sym_blkid_probe_enable_partitions(probe, /* enable= */ true) < 0 ||
             sym_blkid_probe_set_partitions_flags(probe, BLKID_PARTS_MAGIC) < 0)
                 return log_error_errno(errno ?: SYNTHETIC_ERRNO(EIO), "Failed to enable superblock and partition probing.");
 
@@ -4990,7 +5324,7 @@ static int context_wipe_range(Context *context, uint64_t offset, uint64_t size) 
                         break;
 
                 errno = 0;
-                if (sym_blkid_do_wipe(probe, false) < 0)
+                if (sym_blkid_do_wipe(probe, /* dryrun= */ false) < 0)
                         return log_error_errno(errno_or_else(EIO), "Failed to wipe file system signature.");
         }
 
@@ -5034,7 +5368,7 @@ static int context_discard_range(
         if (size <= 0)
                 return 0;
 
-        assert_se((fd = sym_fdisk_get_devfd(context->fdisk_context)) >= 0);
+        fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
 
         if (fstat(fd, &st) < 0)
                 return -errno;
@@ -5419,7 +5753,7 @@ static int partition_target_prepare(
         assert(p);
         assert(ret);
 
-        assert_se((whole_fd = sym_fdisk_get_devfd(context->fdisk_context)) >= 0);
+        whole_fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
 
         t = new(PartitionTarget, 1);
         if (!t)
@@ -5469,9 +5803,9 @@ static int partition_target_prepare(
 
                         context->needs_rescan = true;
 
-                        dev_fd = open(part_node, O_RDWR|O_CLOEXEC|O_NOCTTY);
+                        dev_fd = xopenat(AT_FDCWD, part_node, O_RDWR|O_NOCTTY);
                         if (dev_fd < 0) {
-                                r = -errno;
+                                r = dev_fd;
                                 int q = block_device_remove_partition(whole_fd, nr);
                                 if (q < 0)
                                         log_warning_errno(q, "Error while removing block device partition '%s', ignoring: %m", part_node);
@@ -5573,7 +5907,7 @@ static int partition_target_sync(Context *context, Partition *p, PartitionTarget
         assert(p);
         assert(t);
 
-        assert_se((whole_fd = sym_fdisk_get_devfd(context->fdisk_context)) >= 0);
+        whole_fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
 
         log_info("Syncing future partition %"PRIu64" contents to disk.", p->partno);
 
@@ -5710,7 +6044,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
         _cleanup_free_ char *vl = NULL;
         r = volume_label(p, &vl);
         if (r < 0)
-                return log_error_errno(r, "Failed to generate volume label: %m");
+                return r;
 
         const char *node = partition_target_path(target);
         struct crypt_params_luks2 luks_params = {
@@ -5771,11 +6105,11 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                 /* Disable kernel keyring usage by libcryptsetup as a workaround for
                  * https://gitlab.com/cryptsetup/cryptsetup/-/merge_requests/273. This makes sure that we can
                  * do offline encryption even when repart is running in a container. */
-                r = sym_crypt_volume_key_keyring(cd, false);
+                r = sym_crypt_volume_key_keyring(cd, /* enable= */ false);
                 if (r < 0)
                         return log_error_errno(r, "Failed to disable kernel keyring: %m");
 
-                r = sym_crypt_metadata_locking(cd, false);
+                r = sym_crypt_metadata_locking(cd, /* enable= */ false);
                 if (r < 0)
                         return log_error_errno(r, "Failed to disable metadata locking: %m");
 
@@ -5790,7 +6124,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                         "aes",
                         "xts-plain64",
                         SD_ID128_TO_UUID_STRING(p->luks_uuid),
-                        NULL,
+                        /* volume_key= */ NULL,
                         /* volume_key_size= */ volume_key_size,
                         &luks_params);
         if (r < 0)
@@ -5804,17 +6138,16 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                          * (e.g. kdump with crashkernel=512MB). */
                         r = cryptsetup_set_minimal_pbkdf(cd);
                 } else {
-                        /* For argon2id or pbkdf2, set the type and let libcryptsetup benchmark
-                         * and determine the parameters. */
-                        static const struct crypt_pbkdf_type argon2id_pbkdf = {
-                                .type = "argon2id",
-                        };
-                        static const struct crypt_pbkdf_type pbkdf2_pbkdf = {
-                                .type = "pbkdf2",
-                        };
+                        assert(IN_SET(p->encrypt_kdf, ENCRYPT_KDF_ARGON2ID, ENCRYPT_KDF_PBKDF2));
 
-                        r = sym_crypt_set_pbkdf_type(cd, p->encrypt_kdf == ENCRYPT_KDF_ARGON2ID ?
-                                                     &argon2id_pbkdf : &pbkdf2_pbkdf);
+                        /* Use libcryptsetup's full defaults, including the benchmark target and hash. */
+                        const char *kdf = p->encrypt_kdf == ENCRYPT_KDF_ARGON2ID ? CRYPT_KDF_ARGON2ID : CRYPT_KDF_PBKDF2;
+                        const struct crypt_pbkdf_type *pbkdf = sym_crypt_get_pbkdf_type_params(kdf);
+                        if (!pbkdf)
+                                return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                                       "Failed to get default parameters for KDF type '%s'.", kdf);
+
+                        r = sym_crypt_set_pbkdf_type(cd, pbkdf);
                 }
                 if (r < 0)
                         return log_error_errno(r, "Failed to set KDF type: %m");
@@ -5853,7 +6186,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                 if (!vk.iov_base)
                         return log_oom();
 
-                r = sym_crypt_volume_key_get(cd, CRYPT_ANY_SLOT, (char *) vk.iov_base, &vk.iov_len, NULL, 0);
+                r = sym_crypt_volume_key_get(cd, CRYPT_ANY_SLOT, (char *) vk.iov_base, &vk.iov_len, /* passphrase= */ NULL, /* passphrase_size= */ 0);
                 if (r < 0)
                         return log_error_errno(r, "Failed to get volume key: %m");
 
@@ -5881,7 +6214,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                 r = sym_crypt_keyslot_add_by_volume_key(
                                 cd,
                                 CRYPT_ANY_SLOT,
-                                NULL,
+                                /* volume_key= */ NULL,
                                 /* volume_key_size= */ volume_key_size,
                                 strempty(iovec_key->iov_base),
                                 iovec_key->iov_len);
@@ -5932,6 +6265,10 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                         if (r < 0)
                                 return log_error_errno(r, "Could not convert public key to TPM2B_PUBLIC: %m");
                 }
+
+                /* A policy reference only applies to a signed PCR policy, hence ignore it without one. An
+                 * empty --tpm2-public-key-policyref= clears TPM2PublicKeyPolicyRef= from the definition. */
+                const char *pubkey_policy_ref = iovec_is_set(&pubkey) ? empty_to_null(arg_tpm2_public_key_policyref ?: p->tpm2_public_key_policyref) : NULL;
 
                 _cleanup_(tpm2_pcrlock_policy_done) Tpm2PCRLockPolicy pcrlock_policy = {};
                 if (arg_tpm2_pcrlock) {
@@ -5992,7 +6329,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                                 pcr_values,
                                 n_pcr_values,
                                 iovec_is_set(&pubkey) ? &public : NULL,
-                                iovec_is_set(&pubkey) ? arg_tpm2_public_key_policyref : NULL,
+                                pubkey_policy_ref,
                                 /* use_pin= */ false,
                                 arg_tpm2_pcrlock && !iovec_is_set(&pubkey) ? &pcrlock_policy : NULL,
                                 policy_hash + 0);
@@ -6081,7 +6418,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                                 hash_pcr_mask,
                                 hash_pcr_bank,
                                 &pubkey,
-                                arg_tpm2_public_key_policyref,
+                                pubkey_policy_ref,
                                 arg_tpm2_public_key_pcr_mask,
                                 /* primary_alg= */ 0,
                                 blobs,
@@ -6093,6 +6430,11 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                                 &pcrlock_policy.nv_handle,
                                 flags,
                                 &(Argon2IdParameters) {},
+                                /* fido2_cid= */ NULL,
+                                /* fido2_public_key= */ NULL,
+                                /* fido2_public_key_algorithm= */ NULL,
+                                /* fido2_public_key_tag= */ NULL,
+                                /* fido2_flags= */ 0,
                                 &v);
                 if (r < 0)
                         return log_error_errno(r, "Failed to prepare TPM2 JSON token object: %m");
@@ -6120,11 +6462,11 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
         if (offline) {
                 r = sym_crypt_reencrypt_init_by_passphrase(
                                 cd,
-                                NULL,
+                                /* name= */ NULL,
                                 passphrase,
                                 passphrase_size,
                                 CRYPT_ANY_SLOT,
-                                0,
+                                /* keyslot_new= */ 0,
                                 sym_crypt_get_cipher(cd),
                                 sym_crypt_get_cipher_mode(cd),
                                 &reencrypt_params);
@@ -6149,18 +6491,18 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
 
                 r = sym_crypt_reencrypt_init_by_passphrase(
                                 cd,
-                                NULL,
+                                /* name= */ NULL,
                                 passphrase,
                                 passphrase_size,
                                 CRYPT_ANY_SLOT,
-                                0,
-                                NULL,
-                                NULL,
+                                /* keyslot_new= */ 0,
+                                /* cipher= */ NULL,
+                                /* cipher_mode= */ NULL,
                                 &reencrypt_params);
                 if (r < 0)
                         return log_error_errno(r, "Failed to load reencryption context: %m");
 
-                r = sym_crypt_reencrypt_run(cd, NULL, NULL);
+                r = sym_crypt_reencrypt_run(cd, /* progress= */ NULL, /* usrptr= */ NULL);
                 if (r < 0)
                         return log_error_errno(r, "Failed to encrypt %s: %m", node);
         } else {
@@ -6175,7 +6517,7 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                 r = sym_crypt_activate_by_volume_key(
                                 cd,
                                 dm_name,
-                                NULL,
+                                /* volume_key= */ NULL,
                                 /* volume_key_size= */ volume_key_size,
                                 (allow_discards ? CRYPT_ACTIVATE_ALLOW_DISCARDS : 0) |
                                 (temporary && p->integrity == INTEGRITY_INLINE ? CRYPT_ACTIVATE_NO_JOURNAL : 0) |
@@ -6202,9 +6544,9 @@ static int partition_encrypt(Context *context, Partition *p, PartitionTarget *ta
                                  integrity_alg_to_string(p->integrity_alg), p->partno);
                 }
 
-                dev_fd = open(vol, O_RDWR|O_CLOEXEC|O_NOCTTY);
+                dev_fd = xopenat(AT_FDCWD, vol, O_RDWR|O_NOCTTY);
                 if (dev_fd < 0)
-                        return log_error_errno(errno, "Failed to open LUKS volume '%s': %m", vol);
+                        return log_error_errno(dev_fd, "Failed to open LUKS volume '%s': %m", vol);
 
                 if (flock(dev_fd, LOCK_EX) < 0)
                         return log_error_errno(errno, "Failed to lock '%s': %m", vol);
@@ -6287,7 +6629,7 @@ static int partition_format_verity_hash(
         cryptsetup_enable_logging(cd);
 
         r = sym_crypt_format(
-                        cd, CRYPT_VERITY, NULL, NULL, SD_ID128_TO_UUID_STRING(p->verity_uuid), NULL, 0,
+                        cd, CRYPT_VERITY, /* cipher= */ NULL, /* cipher_mode= */ NULL, SD_ID128_TO_UUID_STRING(p->verity_uuid), /* volume_key= */ NULL, /* volume_key_size= */ 0,
                         &(struct crypt_params_verity){
                                 .data_device = data_node,
                                 .flags = CRYPT_VERITY_CREATE_HASH,
@@ -6327,7 +6669,7 @@ static int partition_format_verity_hash(
         if (!rh.iov_base)
                 return log_oom();
 
-        r = sym_crypt_volume_key_get(cd, CRYPT_ANY_SLOT, (char *) rh.iov_base, &rh.iov_len, NULL, 0);
+        r = sym_crypt_volume_key_get(cd, CRYPT_ANY_SLOT, (char *) rh.iov_base, &rh.iov_len, /* passphrase= */ NULL, /* passphrase_size= */ 0);
         if (r < 0)
                 return log_error_errno(r, "Failed to get verity root hash of partition %s: %m", strna(hint));
 
@@ -6357,7 +6699,6 @@ static int sign_verity_roothash(
                 struct iovec *ret_signature) {
 
 #if HAVE_OPENSSL
-        _cleanup_(BIO_freep) BIO *rb = NULL;
         _cleanup_(PKCS7_freep) PKCS7 *p7 = NULL;
         _cleanup_free_ char *hex = NULL;
         _cleanup_free_ uint8_t *sig = NULL;
@@ -6378,13 +6719,33 @@ static int sign_verity_roothash(
         if (!hex)
                 return log_oom();
 
-        rb = sym_BIO_new_mem_buf(hex, -1);
-        if (!rb)
-                return log_oom();
+        /* pkcs7_new() doesn't check that the private key belongs to the certificate. A signature made with
+         * another key fails to verify when the image is activated. */
+        if (sym_EVP_PKEY_eq(sym_X509_get0_pubkey(context->certificate), context->private_key) != 1)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Private key does not match the certificate.");
 
-        p7 = sym_PKCS7_sign(context->certificate, context->private_key, NULL, rb, PKCS7_DETACHED|PKCS7_NOATTR|PKCS7_BINARY);
-        if (!p7)
-                return log_openssl_errors(LOG_ERR, "Failed to calculate PKCS7 signature");
+        /* PKCS7_sign() signs with a random nonce for ECDSA keys. The signature then differs on every build.
+         * We set up the signer info with pkcs7_new() instead and sign with digest_and_sign(), which uses
+         * deterministic nonces (RFC 6979) if the key supports them. Without signed attributes,
+         * PKCS7_sign() signs the digest of the content the same way, so a signature with an RSA key stays
+         * the same. */
+        PKCS7_SIGNER_INFO *si;
+        r = pkcs7_new(context->certificate, context->private_key, "SHA256", &p7, &si);
+        if (r < 0)
+                return log_error_errno(r, "Failed to set up PKCS7 signature: %m");
+
+        if (sym_PKCS7_set_detached(p7, true) == 0)
+                return log_openssl_errors(LOG_ERR, "Failed to set PKCS7 detached attribute");
+
+        _cleanup_free_ void *enc_digest = NULL;
+        size_t enc_digest_size;
+        r = digest_and_sign(sym_EVP_sha256(), context->private_key, hex, SIZE_MAX, &enc_digest, &enc_digest_size);
+        if (r < 0)
+                return log_error_errno(r, "Failed to calculate PKCS7 signature: %m");
+        if (enc_digest_size > INT_MAX)
+                return log_error_errno(SYNTHETIC_ERRNO(E2BIG), "PKCS7 signature too large.");
+
+        sym_ASN1_STRING_set0(si->enc_digest, TAKE_PTR(enc_digest), (int) enc_digest_size);
 
         sigsz = sym_i2d_PKCS7(p7, &sig);
         if (sigsz < 0)
@@ -6423,16 +6784,12 @@ static int iovec_roothash_from_uuid_pair(
         return 0;
 }
 
-static const VeritySettings *lookup_verity_settings_by_uuid_pair(sd_id128_t data_uuid, sd_id128_t hash_uuid) {
-        _cleanup_(iovec_done) struct iovec roothash = {};
-        int r;
-
-        r = iovec_roothash_from_uuid_pair(data_uuid, hash_uuid, &roothash);
-        if (r < 0)
-                return NULL;
+static const VeritySettings *lookup_verity_settings_by_roothash(const struct iovec *roothash) {
+        assert(roothash);
+        assert(iovec_is_set(roothash));
 
         VeritySettings key = {
-                .root_hash = roothash,
+                .root_hash = *roothash,
         };
 
         return set_get(arg_verity_settings, &key);
@@ -6472,7 +6829,7 @@ static int partition_format_verity_sig(Context *context, Partition *p) {
                         return log_error_errno(r, "Unable to derive roothash: %m");
         }
 
-        verity_settings = lookup_verity_settings_by_uuid_pair(rp->current_uuid, hp->current_uuid);
+        verity_settings = lookup_verity_settings_by_roothash(&hp->roothash);
 
         if (!verity_settings) {
 #if HAVE_OPENSSL
@@ -6491,7 +6848,7 @@ static int partition_format_verity_sig(Context *context, Partition *p) {
 
         (void) partition_hint(p, context->node, &hint);
 
-        assert_se((whole_fd = sym_fdisk_get_devfd(context->fdisk_context)) >= 0);
+        whole_fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
 
         _cleanup_(iovec_done) struct iovec sig_free = {};
         const struct iovec *roothash, *sig;
@@ -6522,7 +6879,7 @@ static int partition_format_verity_sig(Context *context, Partition *p) {
         if (r < 0)
                 return log_error_errno(r, "Failed to build verity signature JSON object: %m");
 
-        r = sd_json_variant_format(v, 0, &text);
+        r = sd_json_variant_format(v, /* flags= */ 0, &text);
         if (r < 0)
                 return log_error_errno(r, "Failed to format verity signature JSON object: %m");
 
@@ -6541,6 +6898,15 @@ static int partition_format_verity_sig(Context *context, Partition *p) {
                 return log_error_errno(errno, "Failed to synchronize partition %s: %m", strna(hint));
 
         return 0;
+}
+
+static bool verity_roothash_pending(const Partition *rp, const Partition *hp) {
+        assert(rp);
+        assert(hp);
+
+        return !iovec_is_set(&hp->roothash) &&
+               ((!PARTITION_EXISTS(rp) && rp->copy_blocks_fd < 0) ||
+                (!PARTITION_EXISTS(hp) && hp->copy_blocks_fd < 0));
 }
 
 static int progress_bytes(uint64_t n_bytes, uint64_t bps, void *userdata) {
@@ -6608,8 +6974,23 @@ static int context_copy_blocks(Context *context) {
                         continue;
 
                 /* For offline signing case */
-                if (!set_isempty(arg_verity_settings) && partition_designator_is_verity_sig(p->type.designator))
-                        return partition_format_verity_sig(context, p);
+                if (!set_isempty(arg_verity_settings) && p->copy_blocks_fd < 0 &&
+                    p->verity == VERITY_SIG) {
+                        Partition *hp, *rp;
+
+                        assert_se(hp = p->siblings[VERITY_HASH]);
+                        assert_se(rp = p->siblings[VERITY_DATA]);
+
+                        /* The root hash is only available after new data/hash partitions are formatted. */
+                        if (verity_roothash_pending(rp, hp))
+                                continue;
+
+                        r = partition_format_verity_sig(context, p);
+                        if (r < 0)
+                                return r;
+
+                        continue;
+                }
 
                 if (p->copy_blocks_fd < 0)
                         continue;
@@ -6720,7 +7101,7 @@ static int add_exclude_path(const char *path, Hashmap **denylist, DenyType type)
         if (!st)
                 return log_oom();
 
-        r = chase_and_stat(path, arg_copy_source, CHASE_PREFIX_ROOT, NULL, st);
+        r = chase_and_stat(path, arg_copy_source, CHASE_PREFIX_ROOT, /* ret_path= */ NULL, st);
         if (r == -ENOENT)
                 return 0;
         if (r < 0)
@@ -6894,7 +7275,7 @@ static int add_subvolume_path(const char *path, BtrfsSubvolFlags flags, Hashmap 
         if (!st)
                 return log_oom();
 
-        r = chase_and_stat(path, arg_copy_source, CHASE_PREFIX_ROOT, NULL, st);
+        r = chase_and_stat(path, arg_copy_source, CHASE_PREFIX_ROOT, /* ret_path= */ NULL, st);
         if (r == -ENOENT)
                 return 0;
         if (r < 0)
@@ -6932,15 +7313,19 @@ static int make_subvolumes_hashmap(const Partition *p, Hashmap **ret) {
         }
 
         if (p->suppressing_supplement) {
-                Hashmap *supplemented_by;
+                _cleanup_hashmap_free_ Hashmap *supplemented_by = NULL;
 
                 r = make_subvolumes_hashmap(p->supplemented_by, &supplemented_by);
                 if (r < 0)
                         return r;
 
-                r = hashmap_merge(hashmap, supplemented_by);
-                if (r < 0)
-                        return log_oom();
+                if (!hashmap)
+                        hashmap = TAKE_PTR(supplemented_by);
+                else {
+                        r = hashmap_move(hashmap, supplemented_by);
+                        if (r < 0)
+                                return log_oom();
+                }
         }
 
         *ret = TAKE_PTR(hashmap);
@@ -6978,15 +7363,19 @@ static int make_subvolumes_by_source_inode_hashmap(
         }
 
         if (p->suppressing_supplement) {
-                Hashmap *supplemented_by;
+                _cleanup_hashmap_free_ Hashmap *supplemented_by = NULL;
 
                 r = make_subvolumes_by_source_inode_hashmap(p->supplemented_by, source, target, &supplemented_by);
                 if (r < 0)
                         return r;
 
-                r = hashmap_merge(hashmap, supplemented_by);
-                if (r < 0)
-                        return log_oom();
+                if (!hashmap)
+                        hashmap = TAKE_PTR(supplemented_by);
+                else {
+                        r = hashmap_move(hashmap, supplemented_by);
+                        if (r < 0)
+                                return log_oom();
+                }
         }
 
         *ret = TAKE_PTR(hashmap);
@@ -7022,9 +7411,9 @@ static int file_is_denylisted(const char *source, Hashmap *denylist) {
                 if (stat_inode_same(&st, &rst))
                         break;
 
-                _cleanup_close_ int new_pfd = openat(pfd, "..", O_DIRECTORY|O_RDONLY);
+                _cleanup_close_ int new_pfd = xopenat(pfd, "..", O_DIRECTORY|O_RDONLY);
                 if (new_pfd < 0)
-                        return log_error_errno(errno, "Failed to open parent directory: %m");
+                        return log_error_errno(new_pfd, "Failed to open parent directory: %m");
 
                 close_and_replace(pfd, new_pfd);
         }
@@ -7078,17 +7467,17 @@ static int do_copy_files(Context *context, Partition *p, const char *root) {
                 if (!path_equal(line->target, "/"))
                         continue;
 
-                rfd = open(root, O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+                rfd = xopenat(AT_FDCWD, root, O_DIRECTORY|O_NOFOLLOW);
                 if (rfd < 0)
-                        return -errno;
+                        return rfd;
 
-                sfd = chase_and_open(line->source, arg_copy_source, CHASE_PREFIX_ROOT, O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOCTTY, NULL);
+                sfd = chase_and_open(line->source, arg_copy_source, CHASE_PREFIX_ROOT, O_PATH|O_DIRECTORY|O_NOCTTY, /* ret_path= */ NULL);
                 if (sfd == -ENOTDIR)
                         continue;
                 if (sfd < 0)
                         return log_error_errno(sfd, "Failed to open source file '%s%s': %m", strempty(arg_copy_source), line->source);
 
-                (void) copy_xattr(sfd, NULL, rfd, NULL, COPY_ALL_XATTRS);
+                (void) copy_xattr(sfd, /* from= */ NULL, rfd, /* to= */ NULL, COPY_ALL_XATTRS);
                 if (copy_ownership)
                         (void) copy_access(sfd, rfd);
                 (void) copy_times_full(sfd, rfd, /* flags= */ 0, ts);
@@ -7114,7 +7503,7 @@ static int do_copy_files(Context *context, Partition *p, const char *root) {
                 if (r < 0)
                         return r;
 
-                sfd = chase_and_open(line->source, arg_copy_source, CHASE_PREFIX_ROOT, O_CLOEXEC|O_NOCTTY, NULL);
+                sfd = chase_and_open(line->source, arg_copy_source, CHASE_PREFIX_ROOT, O_NOCTTY, /* ret_path= */ NULL);
                 if (sfd == -ENOENT) {
                         log_notice_errno(sfd, "Failed to open source file '%s%s', skipping: %m", strempty(arg_copy_source), line->source);
                         continue;
@@ -7128,7 +7517,7 @@ static int do_copy_files(Context *context, Partition *p, const char *root) {
                                 return log_error_errno(r, "Failed to check type of source file '%s': %m", line->source);
 
                         /* We are looking at a directory */
-                        tfd = chase_and_open(line->target, root, CHASE_PREFIX_ROOT, O_RDONLY|O_DIRECTORY|O_CLOEXEC, NULL);
+                        tfd = chase_and_open(line->target, root, CHASE_PREFIX_ROOT, O_RDONLY|O_DIRECTORY, /* ret_path= */ NULL);
                         if (tfd < 0) {
                                 _cleanup_free_ char *dn = NULL, *fn = NULL;
 
@@ -7147,7 +7536,7 @@ static int do_copy_files(Context *context, Partition *p, const char *root) {
                                 if (r < 0)
                                         return log_error_errno(r, "Failed to create parent directory '%s': %m", dn);
 
-                                pfd = chase_and_open(dn, root, CHASE_PREFIX_ROOT, O_RDONLY|O_DIRECTORY|O_CLOEXEC, NULL);
+                                pfd = chase_and_open(dn, root, CHASE_PREFIX_ROOT, O_RDONLY|O_DIRECTORY, /* ret_path= */ NULL);
                                 if (pfd < 0)
                                         return log_error_errno(pfd, "Failed to open parent directory of target: %m");
 
@@ -7211,19 +7600,19 @@ static int do_copy_files(Context *context, Partition *p, const char *root) {
                         if (r < 0)
                                 return log_error_errno(r, "Failed to create parent directory: %m");
 
-                        pfd = chase_and_open(dn, root, CHASE_PREFIX_ROOT, O_RDONLY|O_DIRECTORY|O_CLOEXEC, NULL);
+                        pfd = chase_and_open(dn, root, CHASE_PREFIX_ROOT, O_RDONLY|O_DIRECTORY, /* ret_path= */ NULL);
                         if (pfd < 0)
                                 return log_error_errno(pfd, "Failed to open parent directory of target: %m");
 
-                        tfd = openat(pfd, fn, O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC, 0700);
+                        tfd = xopenat_full(pfd, fn, O_CREAT|O_EXCL|O_WRONLY, /* xopen_flags= */ 0, 0700);
                         if (tfd < 0)
-                                return log_error_errno(errno, "Failed to create target file '%s': %m", line->target);
+                                return log_error_errno(tfd, "Failed to create target file '%s': %m", line->target);
 
                         r = copy_bytes(sfd, tfd, UINT64_MAX, COPY_HOLES|COPY_SIGINT|COPY_TRUNCATE);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to copy '%s' to '%s%s': %m", line->source, strempty(arg_copy_source), line->target);
 
-                        (void) copy_xattr(sfd, NULL, tfd, NULL, COPY_ALL_XATTRS);
+                        (void) copy_xattr(sfd, /* from= */ NULL, tfd, /* to= */ NULL, COPY_ALL_XATTRS);
                         if (copy_ownership)
                                 (void) copy_access(sfd, tfd);
                         (void) copy_times_full(sfd, tfd, /* flags= */ 0, ts);
@@ -7260,6 +7649,129 @@ static int do_make_directories(Partition *p, const char *root) {
                 r = mkdir_p_root_full(root, *d, UID_INVALID, GID_INVALID, 0755, parse_source_date_epoch(), subvolumes);
                 if (r < 0)
                         return log_error_errno(r, "Failed to create directory '%s' in file system: %m", *d);
+        }
+
+        return 0;
+}
+
+static bool partition_has_mount_nodes(const Partition *p) {
+        assert(p);
+
+        return !strv_isempty(p->make_mount_nodes) ||
+                (p->suppressing_supplement && !strv_isempty(p->supplemented_by->make_mount_nodes));
+}
+
+static int do_make_mount_nodes(Partition *p, const char *root, mode_t mode) {
+        _cleanup_hashmap_free_ Hashmap *subvolumes = NULL;
+        _cleanup_free_ char **override_dirs = NULL;
+        usec_t ts = parse_source_date_epoch();
+        int r;
+
+        assert(p);
+        assert(root);
+
+        /* Creates empty directories with the specified access mode (normally 0000), intended to be
+         * over-mounted by other file systems. The immutable flag is applied separately, in
+         * do_make_mount_nodes_immutable(), once all files have been written, since it would otherwise
+         * prohibit any further changes to them. */
+
+        r = make_subvolumes_hashmap(p, &subvolumes);
+        if (r < 0)
+                return r;
+
+        if (p->suppressing_supplement) {
+                r = shallow_join_strv(&override_dirs, p->make_mount_nodes, p->supplemented_by->make_mount_nodes);
+                if (r < 0)
+                        return r;
+        }
+
+        STRV_FOREACH(d, override_dirs ?: p->make_mount_nodes) {
+                _cleanup_free_ char *parent = NULL, *fn = NULL;
+
+                r = path_extract_directory(*d, &parent);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to extract parent directory of '%s': %m", *d);
+
+                r = path_extract_filename(*d, &fn);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to extract file name of '%s': %m", *d);
+
+                r = mkdir_p_root_full(root, parent, UID_INVALID, GID_INVALID, 0755, ts, subvolumes);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to create parent directory of '%s' in file system: %m", *d);
+
+                _cleanup_close_ int pfd = chase_and_open(parent, root, CHASE_PREFIX_ROOT, O_DIRECTORY, /* ret_path= */ NULL);
+                if (pfd < 0)
+                        return log_error_errno(pfd, "Failed to open parent directory of '%s' in file system: %m", *d);
+
+                bool existed_already = false;
+                r = RET_NERRNO(mkdirat(pfd, fn, mode));
+                if (r == -EEXIST)
+                        existed_already = true;
+                else if (r < 0)
+                        return log_error_errno(r, "Failed to create mount node '%s' in file system: %m", *d);
+
+                /* Only pin the mount node via O_PATH, so that we never have to open the (inaccessible)
+                 * directory for reading, and this works without privileges too. */
+                _cleanup_close_ int fd = xopenat(pfd, fn, O_PATH|O_DIRECTORY|O_NOFOLLOW);
+                if (fd < 0)
+                        return log_error_errno(fd, "Failed to open mount node '%s': %m", *d);
+
+                if (existed_already) {
+                        /* Already exists (e.g. created via CopyFiles=), it must be empty, and we adjust the
+                         * access mode. */
+                        r = dir_is_empty_at(fd, /* path= */ NULL, /* ignore_hidden_or_backup= */ false);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to check if mount node '%s' is empty: %m", *d);
+                        if (r == 0)
+                                return log_error_errno(SYNTHETIC_ERRNO(ENOTEMPTY), "Mount node '%s' is not empty, refusing.", *d);
+
+                        r = fchmod_opath(fd, mode);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to set access mode of mount node '%s': %m", *d);
+                }
+
+                if (ts != USEC_INFINITY) {
+                        r = futimens_opath(fd, (const struct timespec[2]) { *TIMESPEC_STORE(ts), *TIMESPEC_STORE(ts) });
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to set timestamp of mount node '%s': %m", *d);
+                }
+
+                r = clamp_directory_mtime(pfd, ts);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to set timestamp of parent directory of '%s': %m", *d);
+        }
+
+        return 0;
+}
+
+static int do_make_mount_nodes_immutable(Partition *p, const char *root) {
+        _cleanup_free_ char **override_dirs = NULL;
+        int r;
+
+        assert(p);
+        assert(root);
+
+        /* Marks the mount nodes immutable, so that nothing can be placed in them unless they are
+         * over-mounted. This is not done when populating via a staging directory, since mkfs does not
+         * carry over inode flags anyway. */
+
+        if (p->suppressing_supplement) {
+                r = shallow_join_strv(&override_dirs, p->make_mount_nodes, p->supplemented_by->make_mount_nodes);
+                if (r < 0)
+                        return r;
+        }
+
+        STRV_FOREACH(d, override_dirs ?: p->make_mount_nodes) {
+                _cleanup_close_ int fd = chase_and_open(*d, root, CHASE_PREFIX_ROOT|CHASE_NOFOLLOW, O_DIRECTORY, /* ret_path= */ NULL);
+                if (fd < 0)
+                        return log_error_errno(fd, "Failed to open mount node '%s': %m", *d);
+
+                r = chattr_fd(fd, FS_IMMUTABLE_FL, FS_IMMUTABLE_FL);
+                if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                        log_debug_errno(r, "File system does not support the immutable flag, not setting it on mount node '%s': %m", *d);
+                else if (r < 0)
+                        return log_error_errno(r, "Failed to set immutable flag on mount node '%s': %m", *d);
         }
 
         return 0;
@@ -7413,9 +7925,9 @@ static int do_make_validatefs_xattrs(const Partition *p, const char *root) {
         if (!partition_add_validatefs(p))
                 return 0;
 
-        _cleanup_close_ int fd = open(root, O_DIRECTORY|O_CLOEXEC);
+        _cleanup_close_ int fd = xopenat(AT_FDCWD, root, O_DIRECTORY);
         if (fd < 0)
-                return log_error_errno(errno, "Failed to open root inode '%s': %m", root);
+                return log_error_errno(fd, "Failed to open root inode '%s': %m", root);
 
         _cleanup_strv_free_ char **l = NULL;
         r = partition_acquire_sibling_labels(p, &l);
@@ -7459,6 +7971,123 @@ static int do_make_validatefs_xattrs(const Partition *p, const char *root) {
         return 0;
 }
 
+static bool partition_wants_manifest(const Partition *p) {
+        assert(p);
+
+        return arg_manifest && p->manifest_name_format;
+}
+
+static int partition_manifest_prepare(Context *context, Partition *p) {
+        assert(context);
+        assert(p);
+
+        /* Sets up the temporary file we collect the manifest of the partition's file system tree in. This
+         * must happen in the parent process, since the tree might be populated in a forked off child (see
+         * partition_populate_filesystem()), which shall write into the very same file.
+         *
+         * The final name of the manifest is only known late (see manifest_name_resolve()), but its
+         * directory is the one of the image. Hence create the file there right-away, so that we can
+         * link it into place under its final name once we know it.
+         *
+         * The manifest is only generated when the final tree is populated, which happens exactly once per
+         * partition: for passes that just determine the minimal size (Minimize=guess) no manifest is
+         * generated. */
+
+        if (!partition_wants_manifest(p))
+                return 0;
+
+        assert(p->manifest_fd < 0);
+        assert(!p->manifest_tmp_path);
+
+        p->manifest_fd = open_tmpfile_linkable(context->node, O_RDWR|O_CLOEXEC, &p->manifest_tmp_path);
+        if (p->manifest_fd < 0)
+                return log_error_errno(p->manifest_fd, "Failed to create temporary file for manifest: %m");
+
+        return 0;
+}
+
+static int partition_manifest_write(Context *context, Partition *p, const char *root, bool staging) {
+        int r;
+
+        assert(context);
+        assert(p);
+        assert(root);
+
+        /* Generates a UAPI.16 manifest of the (fully populated) file system tree at 'root' into the temporary
+         * file set up by partition_manifest_prepare(). Called from whichever process populated the tree.
+         *
+         * If 'staging' is true, 'root' is a staging directory the file system is later created from, rather
+         * than the mounted file system itself. In that case the fields describing the file system (rather
+         * than the tree) would describe the file system the staging directory is located on, hence omit
+         * them. The same applies to the FAT attributes and the inode flags: the former are not carried by
+         * the staging directory at all, and the latter are not carried over into the file system by mkfs
+         * (and might be set on the staging tree for unrelated reasons, e.g. NOCOW inherited from /var/tmp/
+         * or set by copy_tree()). */
+
+        if (!partition_wants_manifest(p))
+                return 0;
+
+        ManifestField fields = arg_manifest_fields;
+        if (staging) {
+                ManifestField m = fields & (MANIFEST_FIELD_FS_UUID|MANIFEST_FIELD_FS_LABEL|MANIFEST_FIELD_FAT_SERIAL|
+                                            MANIFEST_FIELD_READ_ONLY|MANIFEST_FIELD_FLAG_HIDDEN|MANIFEST_FIELD_FLAG_SYSTEM|MANIFEST_FIELD_FLAG_ARCHIVE|
+                                            MANIFEST_FIELD_FLAG_APPEND_ONLY|MANIFEST_FIELD_FLAG_IMMUTABLE|MANIFEST_FIELD_FLAG_NO_ATIME|
+                                            MANIFEST_FIELD_FLAG_NO_COW|MANIFEST_FIELD_FLAG_NO_DUMP);
+                if (m != 0) {
+                        log_notice("%s file system is populated from a staging directory, not recording file system identity, FAT attributes and inode flags in manifest.", p->format);
+                        fields &= ~m;
+                }
+        }
+
+        assert(p->manifest_fd >= 0);
+
+        log_info("Generating manifest of %s filesystem.", p->format);
+
+        _cleanup_close_ int dir_fd = xopenat(AT_FDCWD, root, O_DIRECTORY|O_NOFOLLOW);
+        if (dir_fd < 0)
+                return log_error_errno(dir_fd, "Failed to open populated tree '%s': %m", root);
+
+        _cleanup_close_ int dup_fd = fcntl(p->manifest_fd, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0)
+                return log_error_errno(errno, "Failed to duplicate manifest file descriptor: %m");
+
+        _cleanup_fclose_ FILE *f = take_fdopen(&dup_fd, "w");
+        if (!f)
+                return log_error_errno(errno, "Failed to allocate FILE object for manifest: %m");
+
+        _cleanup_(manifest_context_done) ManifestContext c = MANIFEST_CONTEXT_NULL;
+        c.format = MANIFEST_FORMAT_UAPI16;
+        c.fields = fields;
+        c.output = f;
+#if HAVE_OPENSSL
+        c.certificate = context->manifest_certificate;
+        c.private_key = context->manifest_private_key;
+#endif
+
+        r = manifest_make(&c, dir_fd);
+        if (r < 0)
+                return log_error_errno(r, "Failed to generate manifest: %m");
+
+        /* Refuse incomplete manifests, the same way systemd-manifest does (without --graceful) */
+        if (!c.top_level_covered)
+                return log_error_errno(SYNTHETIC_ERRNO(EUCLEAN), "Top-level inode not covered by manifest, refusing.");
+        uint64_t n_failed = c.n_skipped - c.n_skipped_expected;
+        if (n_failed > 0)
+                return log_error_errno(SYNTHETIC_ERRNO(EUCLEAN),
+                                       "%" PRIu64 " entries skipped while generating manifest, as they could not be read or were not representable in the manifest, refusing.",
+                                       n_failed);
+        if (c.n_metadata_omitted > 0)
+                return log_error_errno(SYNTHETIC_ERRNO(EUCLEAN),
+                                       "%" PRIu64 " metadata fields omitted while generating manifest, as they could not be read or were not representable in the manifest, refusing.",
+                                       c.n_metadata_omitted);
+
+        r = fflush_and_check(f);
+        if (r < 0)
+                return log_error_errno(r, "Failed to write manifest: %m");
+
+        return 0;
+}
+
 static int partition_populate_directory(Context *context, Partition *p, char **ret) {
         _cleanup_(rm_rf_physical_and_freep) char *root = NULL;
         const char *vt;
@@ -7486,9 +8115,9 @@ static int partition_populate_directory(Context *context, Partition *p, char **r
                 _cleanup_close_ int rfd = -EBADF;
                 struct timespec tspec;
 
-                rfd = open(root, O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+                rfd = xopenat(AT_FDCWD, root, O_DIRECTORY|O_NOFOLLOW);
                 if (rfd < 0)
-                        return log_error_errno(errno, "Failed to open temporary directory: %m");
+                        return log_error_errno(rfd, "Failed to open temporary directory: %m");
 
                 timespec_store(&tspec, ts);
                 if (futimens(rfd, (const struct timespec[2]) { tspec, tspec }) < 0)
@@ -7507,7 +8136,30 @@ static int partition_populate_directory(Context *context, Partition *p, char **r
         if (r < 0)
                 return r;
 
+        /* Created after everything else, so that the emptiness check covers all other population steps.
+         *
+         * mkfs reads the staging directory with our privileges. Without CAP_DAC_READ_SEARCH it cannot
+         * descend into (or even list) directories with access mode 0000, hence make the mount nodes
+         * accessible to the owner in that case. */
+        mode_t mount_node_mode = 0000;
+        if (partition_has_mount_nodes(p) && have_effective_cap(CAP_DAC_READ_SEARCH) <= 0) {
+                log_notice("Lacking privileges to populate %s file system with inaccessible directories, creating MakeMountNodes= directories with access mode 0500 instead.", p->format);
+                mount_node_mode = 0500;
+        }
+
+        r = do_make_mount_nodes(p, root, mount_node_mode);
+        if (r < 0)
+                return r;
+
         r = do_make_validatefs_xattrs(p, root);
+        if (r < 0)
+                return r;
+
+        r = partition_manifest_prepare(context, p);
+        if (r < 0)
+                return r;
+
+        r = partition_manifest_write(context, p, root, /* staging= */ true);
         if (r < 0)
                 return r;
 
@@ -7517,11 +8169,14 @@ static int partition_populate_directory(Context *context, Partition *p, char **r
         return 0;
 }
 
-static int partition_populate_filesystem(Context *context, Partition *p, const char *node) {
+static int partition_populate_filesystem(Context *context, Partition *p, const char *node, bool final) {
         int r;
 
         assert(p);
         assert(node);
+
+        /* If 'final' is false, the file system is only populated to determine its minimal size, and is not
+         * what ends up in the image. In that case no manifest is generated. */
 
         log_info("Populating %s filesystem.", p->format);
 
@@ -7530,6 +8185,12 @@ static int partition_populate_filesystem(Context *context, Partition *p, const c
          * detached mount propagation. */
 
         (void) dlopen_libmount(LOG_DEBUG);
+
+        if (final) {
+                r = partition_manifest_prepare(context, p);
+                if (r < 0)
+                        return r;
+        }
 
         r = pidref_safe_fork(
                         "(sd-copy)",
@@ -7547,7 +8208,7 @@ static int partition_populate_filesystem(Context *context, Partition *p, const c
                         _exit(EXIT_FAILURE);
                 }
 
-                if (mount_nofollow_verbose(LOG_ERR, node, fs, p->format, MS_NOATIME|MS_NODEV|MS_NOEXEC|MS_NOSUID, NULL) < 0)
+                if (mount_nofollow_verbose(LOG_ERR, node, fs, p->format, MS_NOATIME|MS_NODEV|MS_NOEXEC|MS_NOSUID, /* options= */ NULL) < 0)
                         _exit(EXIT_FAILURE);
 
                 if (do_copy_files(context, p, fs) < 0)
@@ -7559,13 +8220,24 @@ static int partition_populate_filesystem(Context *context, Partition *p, const c
                 if (do_make_symlinks(p, fs) < 0)
                         _exit(EXIT_FAILURE);
 
+                if (do_make_mount_nodes(p, fs, 0000) < 0)
+                        _exit(EXIT_FAILURE);
+
                 if (do_make_validatefs_xattrs(p, fs) < 0)
+                        _exit(EXIT_FAILURE);
+
+                /* Must happen before the subvolumes are made read-only, as btrfs refuses changing inode
+                 * flags on read-only subvolumes. */
+                if (do_make_mount_nodes_immutable(p, fs) < 0)
                         _exit(EXIT_FAILURE);
 
                 if (make_subvolumes_read_only(p, fs) < 0)
                         _exit(EXIT_FAILURE);
 
                 if (set_default_subvolume(p, fs) < 0)
+                        _exit(EXIT_FAILURE);
+
+                if (final && partition_manifest_write(context, p, fs, /* staging= */ false) < 0)
                         _exit(EXIT_FAILURE);
 
                 r = syncfs_path(AT_FDCWD, fs);
@@ -7652,7 +8324,7 @@ static int finalize_extra_mkfs_options(const Partition *p, const char *root, cha
                         return r;
 
                 if (p->suppressing_supplement) {
-                        r = append_btrfs_subvols(&sv, p->supplemented_by->subvolumes, NULL);
+                        r = append_btrfs_subvols(&sv, p->supplemented_by->subvolumes, /* default_subvolume= */ NULL);
                         if (r < 0)
                                 return r;
 
@@ -7784,7 +8456,7 @@ static int check_mkfs(const Context *context) {
                         continue;
 
                 /* For offline signing case */
-                if (!set_isempty(arg_verity_settings) && partition_designator_is_verity_sig(p->type.designator))
+                if (!set_isempty(arg_verity_settings) && p->verity == VERITY_SIG)
                         continue;
 
                 /* Minimized partitions will use the copy blocks logic so skip those here. */
@@ -7824,10 +8496,6 @@ static int context_mkfs(Context *context) {
 
                 if (partition_defer(context, p))
                         continue;
-
-                /* For offline signing case */
-                if (!set_isempty(arg_verity_settings) && partition_designator_is_verity_sig(p->type.designator))
-                        return partition_format_verity_sig(context, p);
 
                 /* Minimized partitions will use the copy blocks logic so skip those here. */
                 if (p->copy_blocks_fd >= 0)
@@ -7900,9 +8568,9 @@ static int context_mkfs(Context *context) {
 
                 if (t->fd >= 0 && t->path && !t->loop && !t->block_partition) {
                         safe_close(t->fd);
-                        t->fd = open(t->path, O_RDWR|O_CLOEXEC);
+                        t->fd = xopenat(AT_FDCWD, t->path, O_RDWR);
                         if (t->fd < 0)
-                                return log_error_errno(errno, "Failed to reopen temporary file: %m");
+                                return log_error_errno(t->fd, "Failed to reopen temporary file: %m");
                 }
 
                 log_info("Successfully formatted future partition %" PRIu64 ".", p->partno);
@@ -7911,7 +8579,7 @@ static int context_mkfs(Context *context) {
                 if (partition_needs_populate(p) && !root) {
                         assert(t->loop || t->block_partition);
 
-                        r = partition_populate_filesystem(context, p, partition_target_path(t));
+                        r = partition_populate_filesystem(context, p, partition_target_path(t), /* final= */ true);
                         if (r < 0)
                                 return r;
                 }
@@ -8236,7 +8904,7 @@ static int context_mangle_partitions(Context *context) {
                                 assert(p->new_size >= p->current_size);
                                 assert(p->new_size % context->sector_size == 0);
 
-                                r = sym_fdisk_partition_size_explicit(p->current_partition, true);
+                                r = sym_fdisk_partition_size_explicit(p->current_partition, /* enable= */ true);
                                 if (r < 0)
                                         return log_error_errno(r, "Failed to enable explicit sizing: %m");
 
@@ -8298,7 +8966,7 @@ static int context_mangle_partitions(Context *context) {
                         if (r < 0)
                                 return log_error_errno(r, "Failed to set partition type: %m");
 
-                        r = sym_fdisk_partition_size_explicit(q, true);
+                        r = sym_fdisk_partition_size_explicit(q, /* enable= */ true);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to enable explicit sizing: %m");
 
@@ -8329,7 +8997,7 @@ static int context_mangle_partitions(Context *context) {
 
                         log_info("Adding new partition %" PRIu64 " to partition table.", p->partno);
 
-                        r = sym_fdisk_add_partition(context->fdisk_context, q, NULL);
+                        r = sym_fdisk_add_partition(context->fdisk_context, q, /* partno= */ NULL);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to add partition: %m");
 
@@ -8341,20 +9009,31 @@ static int context_mangle_partitions(Context *context) {
         return 0;
 }
 
-static int split_name_printf(Partition *p, char **ret) {
+static int partition_name_printf(Partition *p, const char *format, bool placeholder_uuid, char **ret) {
+        _cleanup_free_ char *placeholder = NULL;
+
         assert(p);
+        assert(format);
+
+        /* If 'placeholder_uuid' is true and the partition UUID is not known yet (which is the case for verity
+         * partitions until they have been generated), %U is resolved to a placeholder that is unique to the
+         * partition, as the final UUID will be. This is useful to check for name collisions early. */
+        if (placeholder_uuid && sd_id128_is_null(p->new_uuid) &&
+            asprintf(&placeholder, "unknown-uuid-%" PRIu64, p->partno) < 0)
+                return -ENOMEM;
 
         const Specifier table[] = {
                 { 't', specifier_string, GPT_PARTITION_TYPE_UUID_TO_STRING_HARDER(p->type.uuid) },
                 { 'T', specifier_id128,  &p->type.uuid                                          },
-                { 'U', specifier_id128,  &p->new_uuid                                           },
+                { 'U', placeholder ? specifier_string : specifier_id128,
+                       placeholder ?: (const void*) &p->new_uuid                                 },
                 { 'n', specifier_uint64, &p->partno                                             },
 
                 COMMON_SYSTEM_SPECIFIERS,
                 {}
         };
 
-        return specifier_printf(p->split_name_format, NAME_MAX, table, arg_root, p, ret);
+        return specifier_printf(format, NAME_MAX, table, arg_root, p, ret);
 }
 
 static int split_node(const char *node, char **ret_base, char **ret_ext) {
@@ -8387,11 +9066,24 @@ static int split_node(const char *node, char **ret_base, char **ret_ext) {
         return 0;
 }
 
-static int split_name_resolve(Context *context) {
-        _cleanup_free_ char *parent = NULL, *base = NULL, *ext = NULL;
+static int partition_name_path(
+                Context *context,
+                Partition *p,
+                const char *format,
+                const char *suffix,
+                bool placeholder_uuid,
+                char **ret) {
+        _cleanup_free_ char *parent = NULL, *base = NULL, *ext = NULL, *resolved = NULL;
         int r;
 
         assert(context);
+        assert(p);
+        assert(format);
+        assert(ret);
+
+        /* Determines the path of an artifact generated for the partition, placed next to the image: named
+         * like the image (minus a ".raw" suffix), followed by a dot, the resolved format string and the
+         * suffix. If 'suffix' is NULL, the ".raw" suffix of the image (if it has one) is used instead. */
 
         r = path_extract_directory(context->node, &parent);
         if (r < 0 && r != -EDESTADDRREQ)
@@ -8401,8 +9093,55 @@ static int split_name_resolve(Context *context) {
         if (r < 0)
                 return r;
 
+        r = partition_name_printf(p, format, placeholder_uuid, &resolved);
+        if (r < 0)
+                return log_error_errno(r, "Failed to resolve specifiers in %s: %m", format);
+
+        const char *s = suffix ?: strempty(ext);
+        char *path = parent ? strjoin(parent, "/", base, ".", resolved, s) : strjoin(base, ".", resolved, s);
+        if (!path)
+                return log_oom();
+
+        *ret = path;
+        return 0;
+}
+
+static int context_refuse_duplicate_paths(Context *context, size_t offset, const char *what) {
+        assert(context);
+        assert(what);
+
+        /* Refuses if two partitions have the same path in the char* field at the specified offset of the
+         * Partition structure */
+
         LIST_FOREACH(partitions, p, context->partitions) {
-                _cleanup_free_ char *resolved = NULL;
+                const char *a = *(char**) ((uint8_t*) p + offset);
+                if (!a)
+                        continue;
+
+                LIST_FOREACH(partitions, q, context->partitions) {
+                        if (p == q)
+                                continue;
+
+                        const char *b = *(char**) ((uint8_t*) q + offset);
+                        if (!streq_ptr(a, b))
+                                continue;
+
+                        return log_error_errno(SYNTHETIC_ERRNO(ENOTUNIQ),
+                                               "%s and %s have the same resolved %s name \"%s\", refusing.",
+                                               p->definition_path, q->definition_path, what, a);
+                }
+        }
+
+        return 0;
+}
+
+static int split_name_resolve(Context *context) {
+        int r;
+
+        assert(context);
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                _cleanup_free_ char *path = NULL;
 
                 if (p->dropped)
                         continue;
@@ -8410,39 +9149,142 @@ static int split_name_resolve(Context *context) {
                 if (!p->split_name_format)
                         continue;
 
-                r = split_name_printf(p, &resolved);
+                r = partition_name_path(context, p, p->split_name_format, /* suffix= */ NULL, /* placeholder_uuid= */ false, &path);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to resolve specifiers in %s: %m", p->split_name_format);
+                        return r;
 
-                if (parent)
-                        p->split_path = strjoin(parent, "/", base, ".", resolved, ext);
-                else
-                        p->split_path = strjoin(base, ".", resolved, ext);
-                if (!p->split_path)
-                        return log_oom();
+                free_and_replace(p->split_path, path);
         }
 
-        LIST_FOREACH(partitions, p, context->partitions) {
-                if (!p->split_path)
+        return context_refuse_duplicate_paths(context, offsetof(Partition, split_path), "split");
+}
+
+static bool match_xattr_is_set(void) {
+        for (XAttrMatch m = 0; m < _XATTR_MATCH_MAX; m++)
+                if (arg_match_xattr[m])
+                        return true;
+
+        return false;
+}
+
+static int parse_match_xattr(XAttrMatch m, const char *option, const char *arg) {
+        assert(m >= 0);
+        assert(m < _XATTR_MATCH_MAX);
+        assert(option);
+
+        /* Each switch adds one entry, the empty string resets the list */
+        if (isempty(arg)) {
+                arg_match_xattr[m] = strv_free(arg_match_xattr[m]);
+                return 0;
+        }
+
+        if (!xattr_match_entry_is_valid(m, arg))
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Invalid argument to %s: %s", option, arg);
+
+        if (strv_extend(&arg_match_xattr[m], arg) < 0)
+                return log_oom();
+
+        return 0;
+}
+
+static int context_load_match_xattrs(Context *context) {
+        Uapi16Xattr *x = NULL;
+        size_t n = 0;
+        int r;
+
+        assert(context);
+        assert(!context->match_xattrs);
+
+        /* Converts the --match-xattr-…= switches into "user.uapi.match_…" extended attributes, each carrying
+         * a NUL separated list of entries. The final NUL byte is dropped, so that a single entry is stored as
+         * plain string, and is hence shown as "text" (rather than Base64) in the manifest. */
+
+        if (!match_xattr_is_set())
+                return 0;
+
+        CLEANUP_ARRAY(x, n, uapi16_xattr_array_free);
+
+        x = new0(Uapi16Xattr, _XATTR_MATCH_MAX);
+        if (!x)
+                return log_oom();
+
+        for (XAttrMatch m = 0; m < _XATTR_MATCH_MAX; m++) {
+                _cleanup_free_ char *name = NULL, *value = NULL;
+                size_t size;
+
+                if (!arg_match_xattr[m])
                         continue;
 
-                LIST_FOREACH(partitions, q, context->partitions) {
-                        if (p == q)
-                                continue;
+                name = strdup(xattr_match_to_xattr_name(m));
+                if (!name)
+                        return log_oom();
 
-                        if (!q->split_path)
-                                continue;
+                r = strv_make_nulstr(arg_match_xattr[m], &value, &size);
+                if (r < 0)
+                        return log_oom();
+                assert(size > 0);
 
-                        if (!streq(p->split_path, q->split_path))
-                                continue;
+                x[n++] = (Uapi16Xattr) {
+                        .name = TAKE_PTR(name),
+                        .value = IOVEC_MAKE(TAKE_PTR(value), size - 1),
+                };
+        }
 
-                        return log_error_errno(SYNTHETIC_ERRNO(ENOTUNIQ),
-                                               "%s and %s have the same resolved split name \"%s\", refusing.",
-                                               p->definition_path, q->definition_path, p->split_path);
-                }
+        r = uapi16_xattr_array_sort(x, n);
+        if (r < 0)
+                return log_error_errno(r, "Failed to sort extended attributes: %m");
+
+        context->match_xattrs = TAKE_PTR(x);
+        context->n_match_xattrs = n;
+        n = 0;
+        return 0;
+}
+
+static int context_apply_match_xattrs_one(Context *context, int fd, const char *path) {
+        int r;
+
+        assert(context);
+        assert(fd >= 0);
+        assert(path);
+
+        FOREACH_ARRAY(x, context->match_xattrs, context->n_match_xattrs) {
+                _cleanup_free_ char *name = strjoin("user.", x->name);
+                if (!name)
+                        return log_oom();
+
+                r = xsetxattr_full(fd, /* path= */ NULL, AT_EMPTY_PATH, name, x->value.iov_base, x->value.iov_len, /* xattr_flags= */ 0);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to set extended attribute '%s' on %s: %m", name, path);
         }
 
         return 0;
+}
+
+static int context_apply_match_xattrs(Context *context) {
+        int fd;
+
+        assert(context);
+
+        if (context->n_match_xattrs == 0)
+                return 0;
+
+        if (context->dry_run)
+                return 0;
+
+        /* Applies the "user.uapi.match_…" extended attributes to the image itself, via the fd we already
+         * have open for it. (The split-out partition files get them in context_split().) */
+
+        fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
+
+        struct stat st;
+        if (fstat(fd, &st) < 0)
+                return log_error_errno(errno, "Failed to stat %s: %m", context->node);
+        if (!S_ISREG(st.st_mode)) {
+                log_notice("%s is not a regular file, not applying extended attributes to it.", context->node);
+                return 0;
+        }
+
+        return context_apply_match_xattrs_one(context, fd, context->node);
 }
 
 static int context_split(Context *context) {
@@ -8474,7 +9316,7 @@ static int context_split(Context *context) {
                         continue;
 
                 if (fd < 0) {
-                        assert_se((fd = sym_fdisk_get_devfd(context->fdisk_context)) >= 0);
+                        fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
 
                         r = read_attr_fd(fd, &attrs);
                         if (r < 0 && !ERRNO_IS_NEG_NOT_SUPPORTED(r))
@@ -8484,7 +9326,7 @@ static int context_split(Context *context) {
                 fdt = xopenat_full(
                                 AT_FDCWD,
                                 p->split_path,
-                                O_WRONLY|O_NOCTTY|O_CLOEXEC|O_NOFOLLOW|O_CREAT|O_EXCL,
+                                O_WRONLY|O_NOCTTY|O_NOFOLLOW|O_CREAT|O_EXCL,
                                 attrs & FS_NOCOW_FL ? XO_NOCOW : 0,
                                 0666);
                 if (fdt < 0)
@@ -8517,6 +9359,491 @@ static int context_split(Context *context) {
                         if (r < 0)
                                 return log_error_errno(r, "Failed to copy to split partition %s: %m", p->split_path);
                 }
+
+                r = context_apply_match_xattrs_one(context, fdt, p->split_path);
+                if (r < 0)
+                        return r;
+        }
+
+        return 0;
+}
+
+static int manifest_gpt_path(Context *context, char **ret) {
+        _cleanup_free_ char *parent = NULL, *base = NULL, *ext = NULL;
+        int r;
+
+        assert(context);
+        assert(ret);
+
+        /* The manifest of the partition table is placed next to the image, named like it, with a
+         * ".Uapi16Manifest" suffix (replacing a ".raw" suffix if there is one) */
+
+        r = path_extract_directory(context->node, &parent);
+        if (r < 0 && r != -EDESTADDRREQ)
+                return log_error_errno(r, "Failed to extract directory from %s: %m", context->node);
+
+        r = split_node(context->node, &base, &ext);
+        if (r < 0)
+                return r;
+
+        char *path = parent ? strjoin(parent, "/", base, UAPI16_MANIFEST_SUFFIX) : strjoin(base, UAPI16_MANIFEST_SUFFIX);
+        if (!path)
+                return log_oom();
+
+        *ret = path;
+        return 0;
+}
+
+static int manifest_name_resolve(Context *context) {
+        int r;
+
+        assert(context);
+
+        /* Resolves the file names of the manifests of the partitions' file system trees, next to the image:
+         * named like the image, with the resolved ManifestName= and ".Uapi16Manifest" appended. */
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                _cleanup_free_ char *path = NULL;
+
+                if (p->dropped)
+                        continue;
+
+                if (!partition_wants_manifest(p))
+                        continue;
+
+                if (partition_defer(context, p))
+                        continue;
+
+                /* No tree was populated for this partition in this run, hence there's nothing to write
+                 * (and nothing that could collide) */
+                if (p->manifest_fd < 0)
+                        continue;
+
+                r = partition_name_path(context, p, p->manifest_name_format, UAPI16_MANIFEST_SUFFIX, /* placeholder_uuid= */ false, &path);
+                if (r < 0)
+                        return r;
+
+                free_and_replace(p->manifest_path, path);
+        }
+
+        return context_refuse_duplicate_paths(context, offsetof(Partition, manifest_path), "manifest");
+}
+
+static int hash_range(int fd, uint64_t offset, uint64_t size, uint8_t ret[static SHA256_DIGEST_SIZE]) {
+        struct sha256_ctx ctx;
+
+        assert(fd >= 0);
+        assert(ret);
+
+        sha256_init_ctx(&ctx);
+
+        for (uint64_t pos = offset, end = offset + size; pos < end;) {
+                uint8_t buffer[64U * 1024U];
+                ssize_t n;
+
+                n = pread(fd, buffer, MIN(end - pos, sizeof(buffer)), pos);
+                if (n < 0) {
+                        if (errno == EINTR)
+                                continue;
+
+                        return log_error_errno(errno, "Failed to read image contents: %m");
+                }
+                if (n == 0)
+                        return log_error_errno(SYNTHETIC_ERRNO(EIO), "Premature EOF while reading image contents.");
+
+                sha256_process_bytes(buffer, n, &ctx);
+                pos += n;
+        }
+
+        sha256_finish_ctx(&ctx, ret);
+        return 0;
+}
+
+static int partition_verity_sig_size(int fd, const Partition *p, uint64_t *ret) {
+        assert(fd >= 0);
+        assert(p);
+        assert(ret);
+        assert(p->offset != UINT64_MAX);
+        assert(p->new_size != UINT64_MAX);
+
+        /* Returns the size of the JSON object in a verity signature partition, i.e. without the trailing
+         * NUL padding, which is trimmed from the split-out file (see context_split()). If the partition
+         * holds no JSON object at all (i.e. is all zeroes, for example an empty B slot of an A/B layout),
+         * returns the full partition size, so that the partition is described as it is. */
+
+        _cleanup_free_ char *buf = malloc(p->new_size);
+        if (!buf)
+                return log_oom();
+
+        ssize_t n = pread(fd, buf, p->new_size, p->offset);
+        if (n < 0)
+                return log_error_errno(errno, "Failed to read verity signature partition: %m");
+        if ((uint64_t) n != p->new_size)
+                return log_error_errno(SYNTHETIC_ERRNO(EIO), "Short read while reading verity signature partition.");
+
+        size_t len = strnlen(buf, p->new_size);
+        *ret = len > 0 ? len : p->new_size;
+        return 0;
+}
+
+static int partition_manifest_gpt_name(Context *context, Partition *p, bool placeholder_uuid, char **ret) {
+        _cleanup_free_ char *path = NULL;
+        int r;
+
+        assert(context);
+        assert(p);
+        assert(ret);
+
+        /* Name the partition like its split-out file, whether or not that is actually generated (i.e.
+         * independently of --split=). If SplitName= is turned off, use the partition number. */
+        r = partition_name_path(context, p, p->split_name_format ?: "%n", /* suffix= */ NULL, placeholder_uuid, &path);
+        if (r < 0)
+                return r;
+
+        r = path_extract_filename(path, ret);
+        if (r < 0)
+                return log_error_errno(r, "Failed to extract filename from %s: %m", path);
+
+        return 0;
+}
+
+static bool partition_manifest_expected(Context *context, const Partition *p) {
+        assert(context);
+        assert(p);
+
+        /* Returns true if a file system tree will be populated for this partition in this run, and hence a
+         * manifest of it is generated, if requested. This mirrors the conditions under which
+         * context_minimize() and context_mkfs() populate partitions. */
+
+        return !p->dropped &&
+                partition_wants_manifest(p) &&
+                !PARTITION_EXISTS(p) &&
+                p->format &&
+                !partition_defer(context, p) &&
+                partition_needs_populate(p);
+}
+
+static int context_check_names_early(Context *context) {
+        _cleanup_strv_free_ char **split_names = NULL, **gpt_names = NULL, **manifest_names = NULL;
+        int r;
+
+        assert(context);
+
+        /* The names of split artifacts and of the objects in the partition table manifest are resolved late
+         * (since the UUIDs of verity partitions are only known once they have been generated), i.e. after
+         * the partition table has been written. Check them for collisions before we make any changes, with
+         * a placeholder for the UUIDs not known yet. The late resolution checks again. The same applies
+         * to the names of the manifests of the partitions' file system trees. */
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                if (p->dropped)
+                        continue;
+
+                if (arg_split && p->split_name_format) {
+                        _cleanup_free_ char *path = NULL;
+
+                        r = partition_name_path(context, p, p->split_name_format, /* suffix= */ NULL, /* placeholder_uuid= */ true, &path);
+                        if (r < 0)
+                                return r;
+
+                        if (strv_contains(split_names, path))
+                                return log_error_errno(SYNTHETIC_ERRNO(ENOTUNIQ),
+                                                       "Multiple partitions resolve to the same split name \"%s\", refusing.",
+                                                       path);
+
+                        r = strv_consume(&split_names, TAKE_PTR(path));
+                        if (r < 0)
+                                return log_oom();
+                }
+
+                if (arg_manifest_gpt && !partition_defer(context, p)) {
+                        _cleanup_free_ char *name = NULL;
+
+                        r = partition_manifest_gpt_name(context, p, /* placeholder_uuid= */ true, &name);
+                        if (r < 0)
+                                return r;
+
+                        if (strv_contains(gpt_names, name))
+                                return log_error_errno(SYNTHETIC_ERRNO(ENOTUNIQ),
+                                                       "Multiple partitions resolve to the same name \"%s\" in the partition table manifest, refusing.",
+                                                       name);
+
+                        r = strv_consume(&gpt_names, TAKE_PTR(name));
+                        if (r < 0)
+                                return log_oom();
+                }
+
+                if (partition_manifest_expected(context, p)) {
+                        _cleanup_free_ char *path = NULL;
+
+                        r = partition_name_path(context, p, p->manifest_name_format, UAPI16_MANIFEST_SUFFIX, /* placeholder_uuid= */ true, &path);
+                        if (r < 0)
+                                return r;
+
+                        if (strv_contains(manifest_names, path))
+                                return log_error_errno(SYNTHETIC_ERRNO(ENOTUNIQ),
+                                                       "Multiple partitions resolve to the same manifest name \"%s\", refusing.",
+                                                       path);
+
+                        r = strv_consume(&manifest_names, TAKE_PTR(path));
+                        if (r < 0)
+                                return log_oom();
+                }
+        }
+
+        return 0;
+}
+
+static int context_manifest_gpt(Context *context) {
+        _cleanup_free_ char *image_name = NULL, *path = NULL;
+        _cleanup_(unlink_and_freep) char *tmp_path = NULL;
+        _cleanup_strv_free_ char **names = NULL;
+        _cleanup_fclose_ FILE *f = NULL;
+        int fd, r;
+
+        assert(context);
+
+        if (!arg_manifest_gpt)
+                return 0;
+
+        /* We didn't write a partition table, hence don't describe it */
+        if (context->dry_run)
+                return 0;
+
+        /* Writes a UAPI.16 manifest describing the partition table: one object for the image as a whole,
+         * and one object per partition, carrying the GPT metadata, the partition's size and the hash of its
+         * contents, and referencing the partition's bytes inside the image by their offset as source. */
+
+        fd = ASSERT_SE_NONNEG(sym_fdisk_get_devfd(context->fdisk_context));
+        assert(context->total != UINT64_MAX);
+
+        r = manifest_gpt_path(context, &path);
+        if (r < 0)
+                return r;
+
+        r = path_extract_filename(context->node, &image_name);
+        if (r < 0)
+                return log_error_errno(r, "Failed to extract filename from %s: %m", context->node);
+
+        /* Write to a temporary file first, and link it into place only once complete */
+        r = fopen_tmpfile_linkable(path, O_WRONLY|O_CLOEXEC, &tmp_path, &f);
+        if (r < 0)
+                return log_error_errno(r, "Failed to create temporary file for partition table manifest %s: %m", path);
+
+        _cleanup_(manifest_context_done) ManifestContext c = MANIFEST_CONTEXT_NULL;
+        c.format = MANIFEST_FORMAT_UAPI16;
+        c.output = f;
+#if HAVE_OPENSSL
+        c.certificate = context->manifest_certificate;
+        c.private_key = context->manifest_private_key;
+#endif
+
+        r = manifest_uapi16_begin(&c);
+        if (r < 0)
+                return r;
+
+        /* The image and every partition carry the same "user.uapi.match_…" extended attributes, if any */
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *xattrs = NULL;
+        if (context->n_match_xattrs > 0) {
+                r = uapi16_xattrs_build_json(context->match_xattrs, context->n_match_xattrs, &xattrs);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to build extended attributes JSON object: %m");
+        }
+
+        /* The objects carry sizes and hashes, the GPT fields, and extended attributes if configured. Declare
+         * that, since the default set of features lacks most of these. Note that if the features of the
+         * individual partition attribute flags are listed, the absence of their fields means the flag is
+         * cleared. */
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *features = NULL;
+        r = uapi16_features_build_json(
+                        MANIFEST_FIELD_SIZE|MANIFEST_FIELD_HASH|_MANIFEST_FIELD_GPT_ALL|(xattrs ? MANIFEST_FIELD_USER_XATTR : 0),
+                        &features);
+        if (r < 0)
+                return log_error_errno(r, "Failed to build features JSON array: %m");
+
+        /* The root object carries the fields of the GPT header */
+        _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL;
+        r = sd_json_buildo(
+                        &v,
+                        SD_JSON_BUILD_PAIR("mediaType", JSON_BUILD_CONST_STRING(UAPI16_MANIFEST_MEDIA_TYPE)),
+                        SD_JSON_BUILD_PAIR_VARIANT("features", features),
+                        SD_JSON_BUILD_PAIR_UUID("gptDiskUuid", context->disk_uuid));
+        if (r < 0)
+                return log_error_errno(r, "Failed to build JSON object: %m");
+
+        r = manifest_uapi16_write_object(&c, v);
+        if (r < 0)
+                return r;
+
+        /* Then an object for the whole image, i.e. the complete disk including the partition table */
+        uint8_t image_hash[SHA256_DIGEST_SIZE];
+        r = hash_range(fd, /* offset= */ 0, context->total, image_hash);
+        if (r < 0)
+                return r;
+
+        v = sd_json_variant_unref(v);
+        r = sd_json_buildo(
+                        &v,
+                        SD_JSON_BUILD_PAIR_STRING("name", image_name),
+                        SD_JSON_BUILD_PAIR_UNSIGNED("size", context->total),
+                        SD_JSON_BUILD_PAIR_HEX("sha256", image_hash, sizeof(image_hash)),
+                        SD_JSON_BUILD_PAIR_CONDITION(!!xattrs, "extendedAttributes", SD_JSON_BUILD_VARIANT(xattrs)));
+        if (r < 0)
+                return log_error_errno(r, "Failed to build JSON object: %m");
+
+        r = manifest_uapi16_write_object(&c, v);
+        if (r < 0)
+                return r;
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                _cleanup_(sd_json_variant_unrefp) sd_json_variant *contents = NULL, *o = NULL;
+                _cleanup_free_ char *name = NULL;
+                uint8_t hash[SHA256_DIGEST_SIZE];
+
+                if (p->dropped)
+                        continue;
+
+                if (partition_defer(context, p))
+                        continue;
+
+                assert(p->offset != UINT64_MAX);
+                assert(p->new_size != UINT64_MAX);
+
+                r = partition_manifest_gpt_name(context, p, /* placeholder_uuid= */ false, &name);
+                if (r < 0)
+                        return r;
+
+                /* Already checked by context_check_names_early(), but the verity partition UUIDs were
+                 * not known back then, hence check again */
+                if (strv_contains(names, name))
+                        return log_error_errno(SYNTHETIC_ERRNO(ENOTUNIQ),
+                                               "Multiple partitions resolve to the same name \"%s\" in the partition table manifest, refusing.",
+                                               name);
+
+                r = strv_extend(&names, name);
+                if (r < 0)
+                        return log_oom();
+
+                /* The split-out file of a verity signature partition is trimmed of the NUL padding, hence
+                 * describe the same bytes here. As those are a prefix of the partition, the object then
+                 * matches both the split-out file and the partition data in the image. */
+                uint64_t size = p->new_size;
+                if (partition_designator_is_verity_sig(p->type.designator)) {
+                        r = partition_verity_sig_size(fd, p, &size);
+                        if (r < 0)
+                                return r;
+                }
+
+                r = hash_range(fd, p->offset, size, hash);
+                if (r < 0)
+                        return r;
+
+                /* The partition's bytes are found in the image at the partition offset.  */
+                r = sd_json_build(&contents, SD_JSON_BUILD_ARRAY(
+                                                  SD_JSON_BUILD_OBJECT(
+                                                                  SD_JSON_BUILD_PAIR_STRING("file", image_name),
+                                                                  SD_JSON_BUILD_PAIR_UNSIGNED("offset", p->offset),
+                                                                  SD_JSON_BUILD_PAIR_UNSIGNED("originalSize", context->total))));
+                if (r < 0)
+                        return log_error_errno(r, "Failed to build JSON array: %m");
+
+                const char *label = p->new_label ?: p->current_label;
+                sd_id128_t uuid = p->new_uuid_is_set ? p->new_uuid : p->current_uuid;
+
+                /* For existing partitions report the flags on disk (we never change them), for new ones
+                 * the flags we just wrote. The individual flag fields are derived from these, so that they
+                 * are consistent with "gptFlags". As their features are listed, they are only included if
+                 * set, as their absence means they are cleared. */
+                uint64_t flags;
+                if (PARTITION_EXISTS(p)) {
+                        r = fdisk_partition_get_attrs_as_uint64(p->current_partition, &flags);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to get partition flags: %m");
+                } else
+                        flags = partition_merge_flags(p);
+
+                r = sd_json_buildo(
+                                &o,
+                                SD_JSON_BUILD_PAIR_STRING("name", name),
+                                SD_JSON_BUILD_PAIR_UNSIGNED("size", size),
+                                SD_JSON_BUILD_PAIR_HEX("sha256", hash, sizeof(hash)),
+                                JSON_BUILD_PAIR_STRING_NON_EMPTY("gptLabel", label),
+                                SD_JSON_BUILD_PAIR_UUID("gptUuid", uuid),
+                                SD_JSON_BUILD_PAIR_UUID("gptTypeUuid", p->type.uuid),
+                                SD_JSON_BUILD_PAIR_UNSIGNED("gptFlags", flags),
+                                SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, SD_GPT_FLAG_NO_AUTO), "gptFlagNoAuto", SD_JSON_BUILD_BOOLEAN(true)),
+                                SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, SD_GPT_FLAG_GROWFS), "gptFlagGrowFileSystem", SD_JSON_BUILD_BOOLEAN(true)),
+                                SD_JSON_BUILD_PAIR_CONDITION(FLAGS_SET(flags, SD_GPT_FLAG_READ_ONLY), "readOnly", SD_JSON_BUILD_BOOLEAN(true)),
+                                SD_JSON_BUILD_PAIR_CONDITION(!!xattrs, "extendedAttributes", SD_JSON_BUILD_VARIANT(xattrs)),
+                                SD_JSON_BUILD_PAIR_VARIANT("contents", contents));
+                if (r < 0)
+                        return log_error_errno(r, "Failed to build JSON object: %m");
+
+                r = manifest_uapi16_write_object(&c, o);
+                if (r < 0)
+                        return r;
+        }
+
+        r = manifest_uapi16_end(&c);
+        if (r < 0)
+                return r;
+
+        r = fchmod_umask(fileno(f), 0666);
+        if (r < 0)
+                return log_error_errno(r, "Failed to set access mode of partition table manifest: %m");
+
+        r = flink_tmpfile(f, tmp_path, path, /* flags= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to link partition table manifest %s into place: %m", path);
+
+        /* If we used a named temporary file, it has been renamed now */
+        tmp_path = mfree(tmp_path);
+
+        /* Remove it again if we fail later on, until context_disarm_auto_removal() is called */
+        free_and_replace(context->manifest_gpt_path, path);
+
+        return 0;
+}
+
+static int context_manifest_files(Context *context) {
+        int r;
+
+        assert(context);
+
+        if (!arg_manifest)
+                return 0;
+
+        /* We didn't write the partitions, hence don't link their manifests into place either (the temporary
+         * files are removed when the partitions are freed) */
+        if (context->dry_run)
+                return 0;
+
+        /* As with context_split(), resolution must happen late, since partition UUIDs of verity partitions
+         * are only known once they have been generated. */
+
+        r = manifest_name_resolve(context);
+        if (r < 0)
+                return r;
+
+        LIST_FOREACH(partitions, p, context->partitions) {
+                if (!p->manifest_path)
+                        continue;
+
+                assert(p->manifest_fd >= 0);
+
+                r = fchmod_umask(p->manifest_fd, 0666);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to set access mode of manifest file: %m");
+
+                r = link_tmpfile(p->manifest_fd, p->manifest_tmp_path, p->manifest_path, /* flags= */ 0);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to link manifest file %s into place: %m", p->manifest_path);
+
+                p->manifest_linked = true;
+
+                /* If we used a named temporary file, it has been renamed now */
+                p->manifest_tmp_path = mfree(p->manifest_tmp_path);
+                p->manifest_fd = safe_close(p->manifest_fd);
         }
 
         return 0;
@@ -8577,17 +9904,17 @@ static int write_primary_descriptor(
         if (r < 0)
                 return r;
 
-        iso9660_set_const_string(desc.volume_set_identifier, sizeof(desc.volume_set_identifier), NULL, /* allow_a_chars= */ false);
+        iso9660_set_const_string(desc.volume_set_identifier, sizeof(desc.volume_set_identifier), /* source= */ NULL, /* allow_a_chars= */ false);
 
         r = iso9660_set_string(desc.publisher_identifier, sizeof(desc.publisher_identifier), publisher_id, /* allow_a_chars= */ true);
         if (r < 0)
                 return r;
 
-        iso9660_set_const_string(desc.data_preparer_identifier, sizeof(desc.data_preparer_identifier), NULL, /* allow_a_chars= */ true);
+        iso9660_set_const_string(desc.data_preparer_identifier, sizeof(desc.data_preparer_identifier), /* source= */ NULL, /* allow_a_chars= */ true);
         iso9660_set_const_string(desc.application_identifier, sizeof(desc.application_identifier), "SYSTEMD-REPART", /* allow_a_chars= */ true);
-        iso9660_set_const_string(desc.copyright_file_identifier, sizeof(desc.copyright_file_identifier), NULL, /* allow_a_chars= */ false);
-        iso9660_set_const_string(desc.abstract_file_identifier, sizeof(desc.abstract_file_identifier), NULL, /* allow_a_chars= */ false);
-        iso9660_set_const_string(desc.bibliographic_file_identifier, sizeof(desc.bibliographic_file_identifier), NULL, /* allow_a_chars= */ false);
+        iso9660_set_const_string(desc.copyright_file_identifier, sizeof(desc.copyright_file_identifier), /* source= */ NULL, /* allow_a_chars= */ false);
+        iso9660_set_const_string(desc.abstract_file_identifier, sizeof(desc.abstract_file_identifier), /* source= */ NULL, /* allow_a_chars= */ false);
+        iso9660_set_const_string(desc.bibliographic_file_identifier, sizeof(desc.bibliographic_file_identifier), /* source= */ NULL, /* allow_a_chars= */ false);
 
         r = iso9660_datetime_from_usec(usec, utc, &desc.volume_creation_date);
         if (r < 0)
@@ -8685,14 +10012,14 @@ static int write_boot_catalog(int fd, uint32_t load_block) {
                  * > consumes the space from the beginning of the “no emulation” image to the end of the
                  * > CD-ROM.
                  */
-                .sector_count = htole16(0),
+                .sector_count = htole16(/* value= */ 0),
                 .load_rba = htole32(load_block),
 
         };
 
         struct el_torito_section_header sh = {
                 .header_indicator = 0x91, /* final header */
-                .nentries = htole16(0), /* no more entries */
+                .nentries = htole16(/* value= */ 0), /* no more entries */
         };
 
         uint8_t sector[ISO9660_BLOCK_SIZE] = {};
@@ -8907,14 +10234,20 @@ static int context_write_partition_table(Context *context) {
                 (void) context_notify(context, PROGRESS_WIPING_DISK, /* object= */ NULL, UINT_MAX);
 
                 /* Erase everything if we operate from scratch, except if the image was just created anyway, and thus is definitely empty. */
-                r = context_wipe_range(context, 0, context->total);
+                r = context_wipe_range(context, /* offset= */ 0, context->total);
                 if (r < 0)
                         return r;
 
                 log_info("Wiped block device.");
 
+                /* Wiping the partition table does not remove the kernel partition devices, do a rescan now
+                 * to avoid -EBUSY later. */
+                r = reread_partition_table_fd(sym_fdisk_get_devfd(context->fdisk_context), /* flags= */ 0, /* args= */ NULL);
+                if (r < 0 && !IN_SET(r, -ENOTBLK, -ENOTTY))
+                        log_warning_errno(r, "Failed to reread partition table after wiping, ignoring: %m");
+
                 if (arg_discard) {
-                        r = context_discard_range(context, 0, context->total);
+                        r = context_discard_range(context, /* offset= */ 0, context->total);
                         if (r == -EOPNOTSUPP)
                                 log_info("Storage does not support discard, not discarding entire block device data.");
                         else if (r < 0)
@@ -9147,7 +10480,7 @@ static int resolve_copy_blocks_auto_candidate(
                                 major(partition_devno), minor(partition_devno),
                                 major(restrict_devno), minor(restrict_devno));
 
-        fd = r = device_open_from_devnum(S_IFBLK, whole_devno, O_RDONLY|O_CLOEXEC|O_NONBLOCK, &p);
+        fd = r = device_open_from_devnum(S_IFBLK, whole_devno, O_RDONLY|O_NONBLOCK, &p);
         if (r < 0)
                 return log_error_errno(r, "Failed to open block device " DEVNUM_FORMAT_STR ": %m",
                                        DEVNUM_FORMAT_VAL(whole_devno));
@@ -9161,7 +10494,7 @@ static int resolve_copy_blocks_auto_candidate(
                 return log_oom();
 
         errno = 0;
-        r = sym_blkid_probe_set_device(b, fd, 0, 0);
+        r = sym_blkid_probe_set_device(b, fd, /* off= */ 0, /* size= */ 0);
         if (r != 0)
                 return log_error_errno(errno_or_else(ENOMEM), "Failed to open block device '%s': %m", p);
 
@@ -9179,7 +10512,7 @@ static int resolve_copy_blocks_auto_candidate(
 
         assert(r == _BLKID_SAFEPROBE_FOUND);
 
-        (void) sym_blkid_probe_lookup_value(b, "PTTYPE", &pttype, NULL);
+        (void) sym_blkid_probe_lookup_value(b, "PTTYPE", &pttype, /* len= */ NULL);
         if (!streq_ptr(pttype, "gpt")) {
                 log_debug("Didn't find a GPT partition table on '%s'.", p);
                 return false;
@@ -9321,7 +10654,7 @@ static int find_backing_devno(
 
         assert(path);
 
-        r = chase(path, root, CHASE_PREFIX_ROOT, &resolved, NULL);
+        r = chase(path, root, CHASE_PREFIX_ROOT, &resolved, /* ret_fd= */ NULL);
         if (r < 0)
                 return r;
 
@@ -9524,7 +10857,7 @@ static int context_open_copy_block_paths(
 
                 if (p->copy_blocks_path) {
 
-                        source_fd = chase_and_open(p->copy_blocks_path, p->copy_blocks_root, CHASE_PREFIX_ROOT, O_RDONLY|O_CLOEXEC|O_NONBLOCK, &opened);
+                        source_fd = chase_and_open(p->copy_blocks_path, p->copy_blocks_root, CHASE_PREFIX_ROOT, O_RDONLY|O_NONBLOCK, &opened);
                         if (source_fd < 0)
                                 return log_error_errno(source_fd, "Failed to open '%s': %m", p->copy_blocks_path);
 
@@ -9543,7 +10876,7 @@ static int context_open_copy_block_paths(
                                 return r;
                         assert(devno != 0);
 
-                        source_fd = r = device_open_from_devnum(S_IFBLK, devno, O_RDONLY|O_CLOEXEC|O_NONBLOCK, &opened);
+                        source_fd = r = device_open_from_devnum(S_IFBLK, devno, O_RDONLY|O_NONBLOCK, &opened);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to open automatically determined source block copy device " DEVNUM_FORMAT_STR ": %m",
                                                        DEVNUM_FORMAT_VAL(devno));
@@ -9574,7 +10907,7 @@ static int context_open_copy_block_paths(
 
                         safe_close(source_fd);
 
-                        source_fd = r = device_open_from_devnum(S_IFBLK, devt, O_RDONLY|O_CLOEXEC|O_NONBLOCK, &bdev);
+                        source_fd = r = device_open_from_devnum(S_IFBLK, devt, O_RDONLY|O_NONBLOCK, &bdev);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to open block device backing '%s': %m", opened);
 
@@ -9646,7 +10979,7 @@ static int context_open_btrfs_filesystems(Context *context) {
                         .source_fd = -EBADF,
                 };
 
-                replacement->mountpoint_fd = xopenat(AT_FDCWD, p->block_device_replace, O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOCTTY);
+                replacement->mountpoint_fd = xopenat(AT_FDCWD, p->block_device_replace, O_RDONLY|O_NONBLOCK|O_NOCTTY);
                 if (replacement->mountpoint_fd < 0)
                         return log_error_errno(replacement->mountpoint_fd, "Failed to open mountpoint %s for btrfs filesystem: %m", p->block_device_replace);
 
@@ -9663,9 +10996,9 @@ static int context_open_btrfs_filesystems(Context *context) {
                         return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "Btrfs filesystem has multiple devices.");
 
                 /* We need to keep the source device open otherwise, it might be collected. */
-                replacement->source_fd = open(replacement->source_path, O_RDONLY|O_CLOEXEC);
+                replacement->source_fd = xopenat(AT_FDCWD, replacement->source_path, O_RDONLY);
                 if (replacement->source_fd < 0)
-                        return log_error_errno(errno, "Failed to open source device %s: %m", replacement->source_path);
+                        return log_error_errno(replacement->source_fd, "Failed to open source device %s: %m", replacement->source_path);
 
                 r = fd_verify_block(replacement->source_fd);
                 if (r < 0)
@@ -9800,7 +11133,7 @@ static int context_fstab(Context *context) {
         if (!path)
                 return log_oom();
 
-        r = fopen_tmpfile_linkable(path, O_WRONLY|O_CLOEXEC, &t, &f);
+        r = fopen_tmpfile_linkable(path, O_WRONLY, &t, &f);
         if (r < 0)
                 return log_error_errno(r, "Failed to open temporary file for %s: %m", path);
 
@@ -9823,9 +11156,9 @@ static int context_fstab(Context *context) {
                                         p->type.designator,
                                         p->format,
                                         /* rw= */ true,
-                                        /* discard= */ !IN_SET(p->type.designator, PARTITION_ESP, PARTITION_XBOOTLDR),
+                                        /* discard= */ false,
                                         &options,
-                                        NULL);
+                                        /* ret_ms_flags= */ NULL);
                         if (r < 0)
                                 return r;
 
@@ -9845,7 +11178,7 @@ static int context_fstab(Context *context) {
 
         switch (arg_append_fstab) {
         case APPEND_AUTO: {
-                r = read_full_file(path, &c, NULL);
+                r = read_full_file(path, &c, /* ret_size= */ NULL);
                 if (r == -ENOENT) {
                         log_debug("File fstab not found in %s", path);
                         break;
@@ -9937,7 +11270,7 @@ static int context_crypttab(Context *context, bool late) {
         if (!path)
                 return log_oom();
 
-        r = fopen_tmpfile_linkable(path, O_WRONLY|O_CLOEXEC, &t, &f);
+        r = fopen_tmpfile_linkable(path, O_WRONLY, &t, &f);
         if (r < 0)
                 return log_error_errno(r, "Failed to open temporary file for %s: %m", path);
 
@@ -9955,7 +11288,7 @@ static int context_crypttab(Context *context, bool late) {
                 fprintf(f, "%s UUID=%s %s %s\n",
                         p->encrypted_volume->name ?: volume,
                         SD_ID128_TO_UUID_STRING(p->luks_uuid),
-                        isempty(p->encrypted_volume->keyfile) ? "-" : p->encrypted_volume->keyfile,
+                        empty_to_dash(p->encrypted_volume->keyfile),
                         strempty(p->encrypted_volume->options));
         }
 
@@ -10090,7 +11423,7 @@ static int context_minimize(Context *context) {
                 fd = xopenat_full(
                                 AT_FDCWD,
                                 temp,
-                                O_CREAT|O_EXCL|O_CLOEXEC|O_RDWR|O_NOCTTY,
+                                O_CREAT|O_EXCL|O_RDWR|O_NOCTTY,
                                 attrs & FS_NOCOW_FL ? XO_NOCOW : 0,
                                 0600);
                 if (fd < 0)
@@ -10108,7 +11441,7 @@ static int context_minimize(Context *context) {
                                                        FORMAT_BYTES(1024ULL * 1024ULL * 1024ULL * 1024ULL));
 
                         if (arg_offline <= 0) {
-                                r = loop_device_make(fd, O_RDWR, 0, UINT64_MAX, context->sector_size, 0, LOCK_EX, &d);
+                                r = loop_device_make(fd, O_RDWR, /* offset= */ 0, UINT64_MAX, context->sector_size, /* loop_flags= */ 0, LOCK_EX, &d);
                                 if (r < 0 && loop_device_error_is_fatal(p, r))
                                         return log_error_errno(r, "Failed to make loopback device of %s: %m", temp);
                         }
@@ -10155,9 +11488,9 @@ static int context_minimize(Context *context) {
                 if (fstype_is_ro(p->format) || is_btrfs) {
                         fd = safe_close(fd);
 
-                        fd = open(temp, O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+                        fd = xopenat(AT_FDCWD, temp, O_RDONLY|O_NONBLOCK);
                         if (fd < 0)
-                                return log_error_errno(errno, "Failed to open temporary file %s: %m", temp);
+                                return log_error_errno(fd, "Failed to open temporary file %s: %m", temp);
 
                         if (fstat(fd, &st) < 0)
                                 return log_error_errno(errno, "Failed to stat temporary file: %m");
@@ -10180,7 +11513,7 @@ static int context_minimize(Context *context) {
                 if (!root) {
                         assert(d);
 
-                        r = partition_populate_filesystem(context, p, d->node);
+                        r = partition_populate_filesystem(context, p, d->node, /* final= */ false);
                         if (r < 0)
                                 return r;
                 }
@@ -10221,7 +11554,7 @@ static int context_minimize(Context *context) {
                         return log_error_errno(errno, "Failed to truncate temporary file to %s: %m", FORMAT_BYTES(fsz));
 
                 if (arg_offline <= 0) {
-                        r = loop_device_make(fd, O_RDWR, 0, UINT64_MAX, context->sector_size, 0, LOCK_EX, &d);
+                        r = loop_device_make(fd, O_RDWR, /* offset= */ 0, UINT64_MAX, context->sector_size, /* loop_flags= */ 0, LOCK_EX, &d);
                         if (r < 0 && loop_device_error_is_fatal(p, r))
                                 return log_error_errno(r, "Failed to make loopback device of %s: %m", temp);
                 }
@@ -10243,7 +11576,7 @@ static int context_minimize(Context *context) {
                 if (!root) {
                         assert(d);
 
-                        r = partition_populate_filesystem(context, p, d->node);
+                        r = partition_populate_filesystem(context, p, d->node, /* final= */ true);
                         if (r < 0)
                                 return r;
                 }
@@ -10304,7 +11637,7 @@ static int context_minimize(Context *context) {
                 fd = xopenat_full(
                                 AT_FDCWD,
                                 temp,
-                                O_RDONLY|O_CLOEXEC|O_CREAT|O_NONBLOCK,
+                                O_RDONLY|O_CREAT|O_NONBLOCK,
                                 attrs & FS_NOCOW_FL ? XO_NOCOW : 0,
                                 0600);
                 if (fd < 0)
@@ -10335,46 +11668,68 @@ static int context_load_keys(Context *context) {
 
         assert(context);
 
-        if (arg_certificate) {
-                if (arg_certificate_source_type == OPENSSL_CERTIFICATE_SOURCE_FILE) {
-                        r = parse_path_argument(arg_certificate, /* suppress_root= */ false, &arg_certificate);
-                        if (r < 0)
-                                return r;
-                }
-
-                r = openssl_load_x509_certificate(
-                                arg_certificate_source_type,
-                                arg_certificate_source,
-                                arg_certificate,
-                                &context->certificate);
+        if (arg_certificate && arg_certificate_source_type == OPENSSL_CERTIFICATE_SOURCE_FILE) {
+                r = parse_path_argument(arg_certificate, /* suppress_root= */ false, &arg_certificate);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to load X.509 certificate from %s: %m", arg_certificate);
+                        return r;
         }
 
-        if (arg_private_key) {
-                if (arg_private_key_source_type == OPENSSL_KEY_SOURCE_FILE) {
-                        r = parse_path_argument(arg_private_key, /* suppress_root= */ false, &arg_private_key);
-                        if (r < 0)
-                                return r;
-                }
-
-                r = openssl_load_private_key(
-                                arg_private_key_source_type,
-                                arg_private_key_source,
-                                arg_private_key,
-                                &(AskPasswordRequest) {
-                                        .tty_fd = -EBADF,
-                                        .id = "repart-private-key-pin",
-                                        .keyring = arg_private_key,
-                                        .credential = "repart.private-key-pin",
-                                        .until = USEC_INFINITY,
-                                        .hup_fd = -EBADF,
-                                },
-                                &context->private_key,
-                                &context->ui);
+        if (arg_private_key && arg_private_key_source_type == OPENSSL_KEY_SOURCE_FILE) {
+                r = parse_path_argument(arg_private_key, /* suppress_root= */ false, &arg_private_key);
                 if (r < 0)
-                        return log_error_errno(r, "Failed to load private key from %s: %m", arg_private_key);
+                        return r;
         }
+
+        r = openssl_load_key_pair(
+                        arg_private_key_source_type,
+                        arg_private_key_source,
+                        arg_private_key,
+                        arg_certificate_source_type,
+                        arg_certificate_source,
+                        arg_certificate,
+                        /* public_key= */ NULL,
+                        ASK_PASSWORD_PRIVATE_KEY_PIN("repart", arg_private_key),
+                        &context->private_key,
+                        &context->certificate,
+                        /* ret_public_key= */ NULL,
+                        &context->ui);
+        if (r < 0)
+                return r;
+
+        if (arg_manifest_certificate && arg_manifest_certificate_source_type == OPENSSL_CERTIFICATE_SOURCE_FILE) {
+                r = parse_path_argument(arg_manifest_certificate, /* suppress_root= */ false, &arg_manifest_certificate);
+                if (r < 0)
+                        return r;
+        }
+
+        if (arg_manifest_private_key && arg_manifest_private_key_source_type == OPENSSL_KEY_SOURCE_FILE) {
+                r = parse_path_argument(arg_manifest_private_key, /* suppress_root= */ false, &arg_manifest_private_key);
+                if (r < 0)
+                        return r;
+        }
+
+        r = openssl_load_key_pair(
+                        arg_manifest_private_key_source_type,
+                        arg_manifest_private_key_source,
+                        arg_manifest_private_key,
+                        arg_manifest_certificate_source_type,
+                        arg_manifest_certificate_source,
+                        arg_manifest_certificate,
+                        /* public_key= */ NULL,
+                        &(AskPasswordRequest) {
+                                .tty_fd = -EBADF,
+                                .id = "repart-manifest-private-key-pin",
+                                .keyring = arg_manifest_private_key,
+                                .credential = "repart.manifest-private-key-pin",
+                                .until = USEC_INFINITY,
+                                .hup_fd = -EBADF,
+                        },
+                        &context->manifest_private_key,
+                        &context->manifest_certificate,
+                        /* ret_public_key= */ NULL,
+                        &context->manifest_ui);
+        if (r < 0)
+                return r;
 
 #endif
         return 0;
@@ -10419,7 +11774,7 @@ static int parse_join_signature(const char *p, Set **verity_settings_map) {
         assert(p);
         assert(verity_settings_map);
 
-        r = extract_first_word(&p, &root_hash, ":", 0);
+        r = extract_first_word(&p, &root_hash, ":", /* flags= */ 0);
         if (r < 0)
                 return log_error_errno(r, "Failed to parse signature parameter '%s': %m", p);
         if (!p)
@@ -10614,7 +11969,7 @@ static int parse_argv(int argc, char *argv[]) {
 
                 OPTION_LONG("split", "BOOL",
                             "Whether to generate split artifacts"):
-                        r = parse_boolean_argument("--split=", opts.arg, NULL);
+                        r = parse_boolean_argument("--split=", opts.arg, /* ret= */ NULL);
                         if (r < 0)
                                 return r;
 
@@ -10625,7 +11980,7 @@ static int parse_argv(int argc, char *argv[]) {
 
                 OPTION_LONG("pretty", "BOOL",
                             "Whether to show pretty summary before doing changes"):
-                        r = parse_boolean_argument("--pretty=", opts.arg, NULL);
+                        r = parse_boolean_argument("--pretty=", opts.arg, /* ret= */ NULL);
                         if (r < 0)
                                 return r;
                         arg_pretty = r;
@@ -10642,7 +11997,7 @@ static int parse_argv(int argc, char *argv[]) {
 
                 OPTION_LONG("factory-reset", "BOOL",
                             "Whether to remove data partitions before recreating them"):
-                        r = parse_boolean_argument("--factory-reset=", opts.arg, NULL);
+                        r = parse_boolean_argument("--factory-reset=", opts.arg, /* ret= */ NULL);
                         if (r < 0)
                                 return r;
                         arg_factory_reset = r;
@@ -10682,7 +12037,7 @@ static int parse_argv(int argc, char *argv[]) {
                 OPTION_LONG("definitions", "DIR",
                             "Find partition definitions in specified directory"): {
                         _cleanup_free_ char *path = NULL;
-                        r = parse_path_argument(opts.arg, false, &path);
+                        r = parse_path_argument(opts.arg, /* suppress_root= */ false, &path);
                         if (r < 0)
                                 return r;
                         if (strv_consume(&arg_definitions, TAKE_PTR(path)) < 0)
@@ -11008,6 +12363,125 @@ static int parse_argv(int argc, char *argv[]) {
 
                         break;
 
+                OPTION_GROUP("Extended Attributes"): {}
+
+                OPTION_LONG("match-xattr-hostname", "GLOB",
+                            "Restrict generated images to systems with a matching hostname"):
+                        r = parse_match_xattr(XATTR_MATCH_HOSTNAME, "--match-xattr-hostname=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("match-xattr-machine-id", "GLOB",
+                            "Restrict generated images to systems with a matching machine ID"):
+                        r = parse_match_xattr(XATTR_MATCH_MACHINE_ID, "--match-xattr-machine-id=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("match-xattr-machine-tags", "GLOB",
+                            "Restrict generated images to systems with a matching machine tag"):
+                        r = parse_match_xattr(XATTR_MATCH_MACHINE_TAGS, "--match-xattr-machine-tags=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("match-xattr-image-id", "GLOB",
+                            "Restrict generated images to systems with a matching os-release IMAGE_ID="):
+                        r = parse_match_xattr(XATTR_MATCH_IMAGE_ID, "--match-xattr-image-id=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("match-xattr-image-version", "EXPR",
+                            "Restrict generated images to systems with a matching os-release IMAGE_VERSION="):
+                        r = parse_match_xattr(XATTR_MATCH_IMAGE_VERSION, "--match-xattr-image-version=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("match-xattr-os-id", "GLOB",
+                            "Restrict generated images to systems with a matching os-release ID="):
+                        r = parse_match_xattr(XATTR_MATCH_OS_ID, "--match-xattr-os-id=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("match-xattr-os-version", "EXPR",
+                            "Restrict generated images to systems with a matching os-release VERSION_ID="):
+                        r = parse_match_xattr(XATTR_MATCH_OS_VERSION, "--match-xattr-os-version=", opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_GROUP("Manifest Generation"): {}
+
+                OPTION_LONG("manifest", "BOOL",
+                            "Whether to generate UAPI.16 manifests of files and directories in populated partitions"):
+                        r = parse_boolean_argument("--manifest=", opts.arg, /* ret= */ NULL);
+                        if (r < 0)
+                                return r;
+
+                        arg_manifest = r;
+                        break;
+
+                OPTION_LONG("manifest-gpt", "BOOL",
+                            "Whether to generate a UAPI.16 manifest of the partition table"):
+                        r = parse_boolean_argument("--manifest-gpt=", opts.arg, /* ret= */ NULL);
+                        if (r < 0)
+                                return r;
+
+                        arg_manifest_gpt = r;
+                        break;
+
+                OPTION_LONG("manifest-fields", "FIELDS",
+                            "Fields to include in manifests of populated partitions (mode, uid, gid, size, hash, "
+                            "symlink, device, hardlink, mtime, user-xattr, user-name, group-name, flag-append-only, "
+                            "flag-immutable, flag-no-atime, flag-no-cow, flag-no-dump, read-only, flag-hidden, flag-system, "
+                            "flag-archive, fs-uuid, fs-label, fat-serial, all, default, none, or +/- prefixed to adjust)"):
+                        r = manifest_fields_from_string(opts.arg, &arg_manifest_fields);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to parse field list: %s", opts.arg);
+                        break;
+
+                OPTION_LONG("manifest-private-key", "PATH|URI",
+                            "Private key to sign generated manifests with"):
+                        r = free_and_strdup_warn(&arg_manifest_private_key, opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("manifest-private-key-source", "SOURCE",
+                            "Specify how to use the private key from --manifest-private-key= "
+                            "(file, provider:PROVIDER, engine:ENGINE)"):
+                        r = parse_openssl_key_source_argument(
+                                        opts.arg,
+                                        &arg_manifest_private_key_source,
+                                        &arg_manifest_private_key_source_type);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("manifest-certificate", "PATH|URI",
+                            "PEM certificate to sign generated manifests with, or a provider-specific "
+                            "designation if --manifest-certificate-source= is used"):
+                        r = free_and_strdup_warn(&arg_manifest_certificate, opts.arg);
+                        if (r < 0)
+                                return r;
+                        break;
+
+                OPTION_LONG("manifest-certificate-source", "SOURCE",
+                            "Specify how to interpret the certificate from --manifest-certificate=. "
+                            "Allows the certificate to be loaded from an OpenSSL provider "
+                            "(file, provider:PROVIDER)"):
+                        r = parse_openssl_certificate_source_argument(
+                                        opts.arg,
+                                        &arg_manifest_certificate_source,
+                                        &arg_manifest_certificate_source_type);
+                        if (r < 0)
+                                return r;
+                        break;
+
                 OPTION_COMMON_INTROSPECT_CLI:
                         return introspect_cli(arg_json_format_flags);
                 }
@@ -11112,10 +12586,33 @@ static int parse_argv(int argc, char *argv[]) {
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
                                        "A path to an image file must be specified when --split is used.");
 
+        if ((arg_manifest || arg_manifest_gpt) && !arg_node)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "A path to an image file must be specified when --manifest= or --manifest-gpt= are used.");
+
+        /* Manifests are signed if (and only if) a private key for them is specified */
+        if (!!arg_manifest_private_key != !!arg_manifest_certificate)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "--manifest-private-key= and --manifest-certificate= must be specified together.");
+
+        if (arg_manifest_private_key && !arg_manifest && !arg_manifest_gpt)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "--manifest-private-key= requires --manifest= or --manifest-gpt=.");
+
+#if !HAVE_OPENSSL
+        if (arg_manifest_private_key)
+                return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "Signing manifests is not supported, compiled without OpenSSL support.");
+#endif
+
+        if (match_xattr_is_set() && !arg_node)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "A path to an image file must be specified when --match-xattr-…= are used.");
+
         if (auto_pcrlock) {
                 assert(!arg_tpm2_pcrlock);
 
-                r = tpm2_pcrlock_search_file(NULL, NULL, &arg_tpm2_pcrlock);
+                r = tpm2_pcrlock_search_file(/* path= */ NULL, /* ret_file= */ NULL, &arg_tpm2_pcrlock);
                 if (r < 0) {
                         if (r != -ENOENT)
                                 log_warning_errno(r, "Search for pcrlock.json failed, assuming it does not exist: %m");
@@ -11264,7 +12761,7 @@ static int acquire_root_devno(
 
 static int find_root(Context *context) {
         _cleanup_free_ char *device = NULL;
-        int r, open_flags = O_CLOEXEC|context_open_mode(context);
+        int r, open_flags = context_open_mode(context);
 
         assert(context);
 
@@ -11297,7 +12794,7 @@ static int find_root(Context *context) {
 
                 /* Note that we don't specify a root argument here: if the user explicitly configured a node
                  * we'll take it relative to the host, not the image */
-                r = acquire_root_devno(arg_node, NULL, open_flags, &context->node, &context->backing_fd);
+                r = acquire_root_devno(arg_node, /* root= */ NULL, open_flags, &context->node, &context->backing_fd);
                 if (r == -EUCLEAN)
                         return btrfs_log_dev_root(LOG_ERR, r, arg_node);
                 if (r < 0)
@@ -11393,9 +12890,9 @@ static int resize_backing_fd(
         if (*fd < 0) {
                 /* Open the file if we haven't opened it yet. Note that we open it read-only here, just to
                  * keep a reference to the file we can pass around. */
-                *fd = open(node, O_RDONLY|O_CLOEXEC);
+                *fd = xopenat(AT_FDCWD, node, O_RDONLY);
                 if (*fd < 0)
-                        return log_error_errno(errno, "Failed to open '%s' in order to adjust size: %m", node);
+                        return log_error_errno(*fd, "Failed to open '%s' in order to adjust size: %m", node);
         }
 
         if (fstat(*fd, &st) < 0)
@@ -11432,9 +12929,9 @@ static int resize_backing_fd(
                 /* This is a loopback device. We can't really grow those directly, but we can grow the
                  * backing file, hence let's do that. */
 
-                writable_fd = open(backing_file, O_WRONLY|O_CLOEXEC|O_NONBLOCK);
+                writable_fd = xopenat(AT_FDCWD, backing_file, O_WRONLY|O_NONBLOCK);
                 if (writable_fd < 0)
-                        return log_error_errno(errno, "Failed to open backing file '%s': %m", backing_file);
+                        return log_error_errno(writable_fd, "Failed to open backing file '%s': %m", backing_file);
 
                 if (fstat(writable_fd, &st) < 0)
                         return log_error_errno(errno, "Failed to stat() backing file '%s': %m", backing_file);
@@ -11455,7 +12952,7 @@ static int resize_backing_fd(
                  * reopen the file for that temporarily. We keep the writable fd only open for this operation though,
                  * as fdisk can't accept it anyway. */
 
-                writable_fd = fd_reopen(*fd, O_WRONLY|O_CLOEXEC);
+                writable_fd = fd_reopen(*fd, O_WRONLY);
                 if (writable_fd < 0)
                         return log_error_errno(writable_fd, "Failed to reopen backing file '%s' writable: %m", node);
         }
@@ -11510,7 +13007,7 @@ static int determine_auto_size(
                 uint64_t *ret_foreign_size,
                 uint64_t *ret_minimal_size) {
 
-        uint64_t current_size, foreign_size, minimal_size;
+        uint64_t current_size, foreign_size, minimal_size, fixed_end = 0, other_size = 0;
 
         assert(c);
 
@@ -11554,6 +13051,31 @@ static int determine_auto_size(
                         return log_error_errno(SYNTHETIC_ERRNO(EOVERFLOW), "Image would grow too large, refusing.");
 
                 minimal_size += m;
+
+                /* New partitions with a fixed offset sit at that offset, no matter how much space comes before
+                 * them. Everything else might not fit in front of them, so it has to be accounted for after
+                 * them. */
+                if (p->fixed_offset != UINT64_MAX && !PARTITION_EXISTS(p)) {
+                        uint64_t end;
+
+                        if (!ADD_SAFE(&end, p->fixed_offset, m))
+                                return log_error_errno(SYNTHETIC_ERRNO(EOVERFLOW), "Image would grow too large, refusing.");
+
+                        fixed_end = MAX(fixed_end, end);
+                } else if (!INC_SAFE(&other_size, m))
+                        return log_error_errno(SYNTHETIC_ERRNO(EOVERFLOW), "Image would grow too large, refusing.");
+        }
+
+        /* If there are fixed offset partitions, the image has to be large enough to hold them and everything
+         * else behind them. This is conservative, as other partitions might fit in front of them. */
+        if (fixed_end > 0) {
+                uint64_t needed;
+
+                if (!ADD_SAFE(&needed, fixed_end, other_size) ||
+                    !INC_SAFE(&needed, (16 * 1024) + c->sector_size))
+                        return log_error_errno(SYNTHETIC_ERRNO(EOVERFLOW), "Image would grow too large, refusing.");
+
+                minimal_size = MAX(minimal_size, needed);
         }
 
         if (current_size != 0)
@@ -11586,9 +13108,13 @@ static void context_sort_partitions(Context *context) {
         LIST_HEAD(Partition, dropped_partitions) = NULL;
 
         while ((p = LIST_POP(partitions, context->partitions))) {
-                if (p->allocated_to_area)
-                        LIST_APPEND(partitions, new_partitions, p);
-                else if (p->dropped)
+                if (p->allocated_to_area) {
+                        /* Partitions with a fixed offset must come first in their free area */
+                        if (p->fixed_offset != UINT64_MAX)
+                                LIST_PREPEND(partitions, new_partitions, p);
+                        else
+                                LIST_APPEND(partitions, new_partitions, p);
+                } else if (p->dropped)
                         LIST_APPEND(partitions, dropped_partitions, p);
                 else
                         LIST_APPEND(partitions, existing_partitions, p);
@@ -11612,9 +13138,12 @@ static void context_sort_partitions(Context *context) {
                 FreeArea *a = p->allocated_to_area;
                 Partition *cursor = a->after;
 
-                /* Advance past partitions of this area that we already inserted */
+                /* Advance past partitions of this area that we already inserted, and, for areas that
+                 * don't follow a partition, past those of areas that start earlier. */
                 LIST_FOREACH(partitions, q, context->partitions)
-                        if (q->allocated_to_area == a)
+                        if (q->allocated_to_area == a ||
+                            (!a->after && q->allocated_to_area && !q->allocated_to_area->after &&
+                             q->allocated_to_area->begin < a->begin))
                                 cursor = q;
 
                 LIST_INSERT_AFTER(partitions, context->partitions, cursor, p);
@@ -11766,13 +13295,13 @@ static int vl_method_run(
                 return r;
 
         if (p.node) {
-                r = acquire_root_devno(p.node, NULL, O_CLOEXEC|context_open_mode(context), &context->node, &context->backing_fd);
+                r = acquire_root_devno(p.node, /* root= */ NULL, context_open_mode(context), &context->node, &context->backing_fd);
                 if (r < 0)
                         return log_error_errno(r, "Failed to open file or determine backing device of %s: %m", p.node);
 
                 r = context_load_partition_table(context);
                 if (r == -EHWPOISON)
-                        return sd_varlink_error(link, "io.systemd.Repart.ConflictingDiskLabelPresent", NULL);
+                        return sd_varlink_error(link, "io.systemd.Repart.ConflictingDiskLabelPresent", /* parameters= */ NULL);
         } else
                 r = context_load_fallback_metrics(context);
         if (r < 0)
@@ -11881,7 +13410,7 @@ static int vl_method_run(
 
         context_disarm_auto_removal(context);
 
-        return sd_varlink_reply(link, NULL);
+        return sd_varlink_reply(link, /* parameters= */ NULL);
 }
 
 static int vl_server(void) {
@@ -12001,6 +13530,10 @@ static int run(int argc, char *argv[]) {
         if (r < 0)
                 return r;
 
+        r = context_load_match_xattrs(context);
+        if (r < 0)
+                return r;
+
         context->defer_partitions_empty = arg_defer_partitions_empty;
         context->defer_partitions_factory_reset = arg_defer_partitions_factory_reset;
 
@@ -12020,7 +13553,7 @@ static int run(int argc, char *argv[]) {
                 if (!d)
                         return log_oom();
 
-                r = search_and_access(d, F_OK, NULL, CONF_PATHS_STRV("systemd/repart/definitions"), &dp);
+                r = search_and_access(d, F_OK, /* root= */ NULL, CONF_PATHS_STRV("systemd/repart/definitions"), &dp);
                 if (r < 0)
                         return log_error_errno(r, "DDI type '%s' is not defined: %m", arg_make_ddi);
 
@@ -12164,6 +13697,10 @@ static int run(int argc, char *argv[]) {
         if (r < 0)
                 return r;
 
+        r = context_check_names_early(context);
+        if (r < 0)
+                return r;
+
         (void) context_dump(context, /* late= */ false);
 
         r = context_write_partition_table(context);
@@ -12175,6 +13712,18 @@ static int run(int argc, char *argv[]) {
                 return r;
 
         r = context_split(context);
+        if (r < 0)
+                return r;
+
+        r = context_apply_match_xattrs(context);
+        if (r < 0)
+                return r;
+
+        r = context_manifest_files(context);
+        if (r < 0)
+                return r;
+
+        r = context_manifest_gpt(context);
         if (r < 0)
                 return r;
 

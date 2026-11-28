@@ -15,6 +15,7 @@
 #include "json-util.h"
 #include "locale-util.h"
 #include "manager.h"
+#include "object-tags.h"
 #include "path-util.h"
 #include "pidref.h"
 #include "scope.h"
@@ -151,6 +152,7 @@ static int unit_context_build_json(sd_json_variant **ret, const char *name, void
                          * https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#%5BUnit%5D%20Section%20Options */
                         JSON_BUILD_PAIR_STRING_NON_EMPTY("Description", u->description),
                         JSON_BUILD_PAIR_STRV_NON_EMPTY("Documentation", u->documentation),
+                        JSON_BUILD_PAIR_STRV_NON_EMPTY("Tags", u->tags),
                         JSON_BUILD_PAIR_CALLBACK_NON_NULL("Wants", unit_dependencies_build_json, u),
                         JSON_BUILD_PAIR_CALLBACK_NON_NULL("WantedBy", unit_dependencies_build_json, u),
                         JSON_BUILD_PAIR_CALLBACK_NON_NULL("Requires", unit_dependencies_build_json, u),
@@ -364,7 +366,7 @@ static int list_unit_one_with_selinux_access_check(sd_varlink *link, Unit *unit)
         if (r < 0)
                 /* If mac_selinux_unit_access_check_varlink() returned a error,
                  * it means that SELinux enforce is on. It also does all the logging(). */
-                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, NULL);
+                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
 
         return list_unit_one(link, unit);
 }
@@ -411,9 +413,9 @@ static int load_unit_and_check(sd_varlink *link, Manager *manager, const char *n
         /* manager_load_unit() will create an object regardless of whether the unit actually exists, so
          * check the state and refuse if it's not in a good state. */
         if (IN_SET(unit->load_state, UNIT_NOT_FOUND, UNIT_STUB, UNIT_MERGED))
-                return sd_varlink_error(link, "io.systemd.Unit.NoSuchUnit", NULL);
+                return sd_varlink_error(link, "io.systemd.Unit.NoSuchUnit", /* parameters= */ NULL);
         if (unit->load_state == UNIT_BAD_SETTING)
-                return sd_varlink_error(link, "io.systemd.Unit.UnitError", NULL);
+                return sd_varlink_error(link, "io.systemd.Unit.UnitError", /* parameters= */ NULL);
         if (unit->load_state == UNIT_ERROR)
                 return sd_varlink_errorbo(
                         link,
@@ -422,7 +424,7 @@ static int load_unit_and_check(sd_varlink *link, Manager *manager, const char *n
                         SD_JSON_BUILD_PAIR_INTEGER("errno", unit->load_error),
                         JSON_BUILD_PAIR_STRING_NON_EMPTY("errnoName", "io.systemd.Unit.UnitError"));
         if (unit->load_state == UNIT_MASKED)
-                return sd_varlink_error(link, "io.systemd.Unit.UnitMasked", NULL);
+                return sd_varlink_error(link, "io.systemd.Unit.UnitMasked", /* parameters= */ NULL);
         assert(UNIT_IS_LOAD_COMPLETE(unit->load_state));
 
         *ret_unit = unit;
@@ -545,7 +547,7 @@ int vl_method_list_units(sd_varlink *link, sd_json_variant *parameters, sd_varli
                 return list_unit_one_with_selinux_access_check(link, unit);
 
         if (!FLAGS_SET(flags, SD_VARLINK_METHOD_MORE))
-                return sd_varlink_error(link, SD_VARLINK_ERROR_EXPECTED_MORE, NULL);
+                return sd_varlink_error(link, SD_VARLINK_ERROR_EXPECTED_MORE, /* parameters= */ NULL);
 
         r = sd_varlink_set_sentinel(link, VARLINK_ERROR_UNIT_NO_SUCH_UNIT);
         if (r < 0)
@@ -630,35 +632,217 @@ void varlink_job_send_change_signal(Job *j) {
                         SD_JSON_BUILD_PAIR_CALLBACK("job", job_build_json, j));
 }
 
+void varlink_job_detach_client(Job *j) {
+        assert(j);
+        assert(j->unit);
+
+        if (!j->varlink)
+                return;
+
+        /* Only drop the unit change subscription if it belongs to this very method call. A unit can carry
+         * two jobs at the same time (the regular one and a NOP one), which may be watched by two different
+         * connections. Detaching one client must not tear down the other one's subscription. */
+        if (j->unit->varlink_unit_change == j->varlink)
+                j->unit->varlink_unit_change = sd_varlink_unref(j->unit->varlink_unit_change);
+
+        j->varlink = sd_varlink_unref(j->varlink);
+        j->varlink_notify_job_changes = false;
+}
+
+void varlink_error_or_close(sd_varlink *link, int error) {
+        int r;
+
+        assert(link);
+
+        r = sd_varlink_error_errno(link, error);
+
+        /* sd_varlink_error_errno() above returns a negative errno even when it queues the reply successfully.
+         * The r < 0 check is redundant here, but matches varlink_dispatch_method(). The state check ensures
+         * we close only if the call still needs a reply, letting a queued error reach the client otherwise. */
+        if (r < 0 && sd_varlink_wants_reply(link)) {
+                log_debug_errno(r, "Failed to send varlink error reply, closing connection: %m");
+                (void) sd_varlink_close(link);
+        }
+}
+
 void varlink_job_send_removed_signal(Job *j) {
+        int r;
+
         assert(j);
 
         if (!j->varlink)
                 return;
 
+        /* Keep the connection alive across subscription cleanup. */
+        _cleanup_(sd_varlink_unrefp) sd_varlink *link = sd_varlink_ref(j->varlink);
+
         /* Send the final reply, which completes the method call */
-        (void) sd_varlink_replybo(
+        r = sd_varlink_replybo(
                         j->varlink,
                         SD_JSON_BUILD_PAIR_CALLBACK("context", unit_context_build_json, j->unit),
                         SD_JSON_BUILD_PAIR_CALLBACK("runtime", unit_runtime_build_json, j->unit),
                         SD_JSON_BUILD_PAIR_CALLBACK("job", job_build_json, j));
 
-        /* Only drop the unit change subscription if it belongs to this very method call. A unit can carry
-         * two jobs at the same time (the regular one and a NOP one), which may be watched by two different
-         * connections, and the one finishing here must not tear down the other one's subscription. */
-        if (j->unit->varlink_unit_change == j->varlink)
-                j->unit->varlink_unit_change = sd_varlink_unref(j->unit->varlink_unit_change);
+        varlink_job_detach_client(j);
 
-        j->varlink = sd_varlink_unref(j->varlink);
+        if (r < 0) {
+                log_unit_debug_errno(j->unit, r, "Failed to send final varlink job reply, sending error reply: %m");
+                /* The job is going away, so complete the call with an error or disconnect the client. */
+                varlink_error_or_close(link, r);
+        }
+}
+
+typedef struct VarlinkJobClient {
+        sd_varlink *varlink;
+        bool notify_job_changes;
+        bool notify_unit_changes;
+} VarlinkJobClient;
+
+static VarlinkJobClient* varlink_job_client_free(VarlinkJobClient *w) {
+        if (!w)
+                return NULL;
+
+        sd_varlink_unref(w->varlink);
+        return mfree(w);
+}
+
+DEFINE_TRIVIAL_CLEANUP_FUNC(VarlinkJobClient*, varlink_job_client_free);
+DEFINE_PRIVATE_HASH_OPS_WITH_VALUE_DESTRUCTOR(
+                varlink_job_client_hash_ops,
+                void, trivial_hash_func, trivial_compare_func,
+                VarlinkJobClient, varlink_job_client_free);
+
+int varlink_job_stash_client_full(
+                Manager *m,
+                uint32_t job_id,
+                sd_varlink *link,
+                bool notify_job_changes,
+                bool notify_unit_changes) {
+
+        int r;
+
+        assert(m);
+        assert(link);
+
+        _cleanup_(varlink_job_client_freep) VarlinkJobClient *w = new(VarlinkJobClient, 1);
+        if (!w)
+                return -ENOMEM;
+
+        *w = (VarlinkJobClient) {
+                .varlink = sd_varlink_ref(link),
+                .notify_job_changes = notify_job_changes,
+                .notify_unit_changes = notify_unit_changes,
+        };
+
+        r = hashmap_ensure_put(&m->stashed_varlink_job_clients, &varlink_job_client_hash_ops, UINT32_TO_PTR(job_id), w);
+        if (r < 0)
+                return r;
+
+        assert(r > 0);
+        TAKE_PTR(w);
+        return 0;
+}
+
+void varlink_job_stash_client(Job *j) {
+        _cleanup_(sd_varlink_unrefp) sd_varlink *link = NULL;
+        int r;
+
+        assert(j);
+        assert(j->manager);
+        assert(j->unit);
+
+        /* The connection outlives the reload but the job doesn't, hence keep it by job id for job_coldplug().
+         * On reexecution the connection is serialized instead, see job_serialize(). */
+        if (!j->varlink)
+                return;
+
+        r = varlink_job_stash_client_full(
+                        j->manager,
+                        j->id,
+                        j->varlink,
+                        j->varlink_notify_job_changes,
+                        j->unit->varlink_unit_change == j->varlink);
+        if (r < 0) {
+                log_unit_warning_errno(j->unit, r, "Failed to stash varlink client of job %" PRIu32 ", sending error reply: %m", j->id);
+                link = sd_varlink_ref(j->varlink);
+                varlink_job_detach_client(j);
+                varlink_error_or_close(link, r);
+        }
+}
+
+void varlink_job_unstash_client(Job *j) {
+        assert(j);
+        assert(j->manager);
+        assert(j->unit);
+
+        _cleanup_(varlink_job_client_freep) VarlinkJobClient *w = NULL;
+
+        w = hashmap_remove(j->manager->stashed_varlink_job_clients, UINT32_TO_PTR(j->id));
+        if (!w)
+                return;
+
+        assert(!j->varlink);
+
+        j->varlink = sd_varlink_ref(w->varlink);
+        j->varlink_notify_job_changes = w->notify_job_changes;
+
+        if (w->notify_unit_changes && !j->unit->varlink_unit_change)
+                j->unit->varlink_unit_change = sd_varlink_ref(w->varlink);
+}
+
+void varlink_job_drop_stashed_client(Manager *m, sd_varlink *link) {
+        VarlinkJobClient *w;
+        void *id;
+
+        assert(m);
+        assert(link);
+
+        HASHMAP_FOREACH_KEY(w, id, m->stashed_varlink_job_clients)
+                if (w->varlink == link) {
+                        varlink_job_client_free(hashmap_remove(m->stashed_varlink_job_clients, id));
+                        break;
+                }
+}
+
+void varlink_job_flush_stashed_clients(Manager *m) {
+        VarlinkJobClient *w;
+        void *id;
+
+        assert(m);
+
+        /* Closing a connection invokes vl_disconnect(), which removes entries from the manager's stash. */
+        _cleanup_hashmap_free_ Hashmap *clients = TAKE_PTR(m->stashed_varlink_job_clients);
+
+        /* Jobs aren't guaranteed to come back after a reload, e.g. when coldplug cancels them */
+        HASHMAP_FOREACH_KEY(w, id, clients) {
+                const char *k;
+                Unit *u;
+
+                log_info("Job %" PRIu32 " did not survive the reload, cancelling its varlink client.", PTR_TO_UINT32(id));
+
+                HASHMAP_FOREACH_KEY(u, k, m->units) {
+                        if (k != u->id)
+                                continue;
+
+                        if (u->varlink_unit_change == w->varlink) {
+                                u->varlink_unit_change = sd_varlink_unref(u->varlink_unit_change);
+                                break;
+                        }
+                }
+
+                varlink_error_or_close(w->varlink, ECANCELED);
+        }
 }
 
 static JSON_DISPATCH_ENUM_DEFINE(dispatch_job_mode, JobMode, job_mode_from_string);
 static JSON_DISPATCH_ENUM_DEFINE(dispatch_collect_mode, CollectMode, collect_mode_from_string);
+static DEFINE_VARLINK_APPLY_ENUM(collect_mode, CollectMode, collect_mode_to_string);
 static JSON_DISPATCH_ENUM_DEFINE(dispatch_job_type, JobType, job_type_from_string);
 
 typedef struct StartTransientContextParameters {
         const char *id;
         const char *description;
+        char **tags;
         CollectMode collect_mode;
         char **dependencies[_UNIT_DEPENDENCY_MAX];
         TransientExecContextParameters *exec;
@@ -666,11 +850,9 @@ typedef struct StartTransientContextParameters {
         TransientServiceParameters *service;
         TransientScopeParameters *scope;
         TransientCGroupContextParameters *cgroup;
-        const char *bad_exec_field;    /* Set by inner Exec dispatcher to the unknown sub-property name */
-        const char *bad_kill_field;
-        const char *bad_service_field;
-        const char *bad_scope_field;
-        const char *bad_cgroup_field;
+
+        sd_bus_error bus_error; /* For errors mapped through D-Bus machinery */
+        char *bad_field; /* Field path for error propagation. */
 } StartTransientContextParameters;
 
 static void start_transient_context_parameters_done(StartTransientContextParameters *p) {
@@ -679,11 +861,14 @@ static void start_transient_context_parameters_done(StartTransientContextParamet
         FOREACH_ELEMENT(d, p->dependencies)
                 strv_free(*d);
 
+        strv_free(p->tags);
         transient_exec_context_parameters_free(p->exec);
         transient_service_parameters_free(p->service);
         transient_scope_parameters_free(p->scope);
         transient_kill_context_parameters_free(p->kill);
         transient_cgroup_context_parameters_free(p->cgroup);
+        sd_bus_error_free(&p->bus_error);
+        free(p->bad_field);
 }
 
 static void start_transient_context_parameters_init(StartTransientContextParameters *p) {
@@ -698,28 +883,49 @@ typedef struct StartTransientParameters {
         JobMode mode;
         int notify_job_changes;
         int notify_unit_changes;
-        char *unsupported_property; /* For error reporting on unknown context fields */
+
+        sd_bus_error bus_error; /* For errors mapped through D-Bus machinery. */
+        char *bad_field; /* Field path for error propagation. */
 } StartTransientParameters;
 
 static void start_transient_parameters_done(StartTransientParameters *p) {
         assert(p);
         start_transient_context_parameters_done(&p->context);
-        free(p->unsupported_property);
+        sd_bus_error_free(&p->bus_error);
+        free(p->bad_field);
 }
 
 static void start_transient_parameters_init(StartTransientParameters *p) {
         assert(p);
         *p = (StartTransientParameters) {
-                .mode = JOB_REPLACE,
+                .mode = _JOB_MODE_INVALID,
                 .notify_job_changes = -1,
                 .notify_unit_changes = -1,
         };
         start_transient_context_parameters_init(&p->context);
 }
 
+static int dispatch_transient_tags(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        char ***ret = ASSERT_PTR(userdata);
+
+        assert(variant);
+
+        /* We want json_dispatch_object_tags, but we also want to differentiate between an explicit null and
+         * an empty array of tags */
+        if (sd_json_variant_is_array(variant) && sd_json_variant_elements(variant) == 0) {
+                char **empty = new0(char*, 1);
+                if (!empty)
+                        return -ENOMEM;
+
+                return strv_free_and_replace(*ret, empty);
+        }
+
+        return json_dispatch_object_tags(name, variant, flags, ret);
+}
+
 static int dispatch_transient_cgroup(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
-        return transient_cgroup_context_dispatch(variant, &p->cgroup, &p->bad_cgroup_field);
+        return transient_cgroup_context_dispatch(variant, &p->cgroup, &p->bad_field);
 }
 
 static int dispatch_dependency(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
@@ -735,40 +941,74 @@ static int dispatch_dependency(const char *name, sd_json_variant *variant, sd_js
                 if (!unit_name_is_valid(*unit, UNIT_NAME_PLAIN|UNIT_NAME_INSTANCE))
                         return json_log(variant, flags, SYNTHETIC_ERRNO(EINVAL), "JSON field '%s' is not a valid unit name.", strna(name));
 
-        strv_free_and_replace(*dest, units);
-        return 0;
+        return strv_free_and_replace(*dest, units);
 }
 
 static int dispatch_transient_service(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
-        return transient_service_dispatch(variant, &p->service, &p->bad_service_field);
+        return transient_service_dispatch(variant, &p->service, &p->bad_field);
 }
 
 static int dispatch_transient_scope(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
-        return transient_scope_dispatch(variant, &p->scope, &p->bad_scope_field);
+        return transient_scope_dispatch(variant, &p->scope, &p->bad_field, &p->bus_error);
 }
 
 static int dispatch_transient_kill(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
-        return transient_kill_context_dispatch(variant, &p->kill, &p->bad_kill_field);
+        return transient_kill_context_dispatch(variant, &p->kill, &p->bad_field);
 }
 
 static int dispatch_transient_exec_context(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         StartTransientContextParameters *p = ASSERT_PTR(userdata);
-        return transient_exec_context_dispatch(variant, &p->exec, &p->bad_exec_field);
+        return transient_exec_context_dispatch(variant, &p->exec, &p->bad_field);
 }
 
-static int dispatch_transient_context(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+static int dispatch_transient_context_preauth(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "ID", SD_JSON_VARIANT_STRING, json_dispatch_const_unit_name, offsetof(StartTransientContextParameters, id), SD_JSON_MANDATORY },
+                {}
+        };
+
+        StartTransientParameters *p = ASSERT_PTR(userdata);
+        const char *bad_field;
+        int r;
+
+        /* Keep pre-auth dispatch to the bare minimum needed for Polkit. Leave other work until after
+         * authorization: opening file descriptors or allocating large buffers here would let unauthorized
+         * callers exhaust our resources. SD_JSON_ALLOW_EXTENSIONS skips the remaining fields here;
+         * the post-auth dispatch will validate them and reject unknown fields. */
+        r = sd_json_dispatch_full(variant, dispatch_table, /* bad= */ NULL, SD_JSON_ALLOW_EXTENSIONS, &p->context, &bad_field);
+        if (r < 0) {
+                sd_bus_error_move(&p->bus_error, &p->context.bus_error);
+                if (bad_field)
+                        varlink_propagate_bad_field(bad_field, /* child_bad_field= */ NULL, &p->bad_field);
+                return r;
+        }
+
+        /* Reject unsupported unit types early, before asking for authorization. */
+        UnitType t = unit_name_to_type(p->context.id);
+        if (t < 0)
+                return varlink_propagate_bad_field_errno(EINVAL, "ID", /* child_bad_field= */ NULL, &p->bad_field);
+
+        if (!unit_vtable[t]->can_transient)
+                return -EMEDIUMTYPE;
+
+        return 0;
+}
+
+static int dispatch_transient_context_postauth(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
         static const sd_json_dispatch_field base_context_dispatch[] = {
-                { "ID",          SD_JSON_VARIANT_STRING, json_dispatch_const_unit_name,   offsetof(StartTransientContextParameters, id),           SD_JSON_MANDATORY },
-                { "Description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string,   offsetof(StartTransientContextParameters, description),  0                 },
-                { "CollectMode", SD_JSON_VARIANT_STRING, dispatch_collect_mode,           offsetof(StartTransientContextParameters, collect_mode), 0                 },
-                { "Exec",        SD_JSON_VARIANT_OBJECT, dispatch_transient_exec_context, 0,                                                       0                 },
-                { "Kill",        SD_JSON_VARIANT_OBJECT, dispatch_transient_kill,         0,                                                       0                 },
-                { "Service",     SD_JSON_VARIANT_OBJECT, dispatch_transient_service,      0,                                                       0                 },
-                { "Scope",       SD_JSON_VARIANT_OBJECT, dispatch_transient_scope,        0,                                                       0                 },
-                { "CGroup",      SD_JSON_VARIANT_OBJECT, dispatch_transient_cgroup,       0,                                                       0                 },
+                /* ID is already validated and stored before authorization via dispatch_transient_context_preauth(). */
+                { "ID",          SD_JSON_VARIANT_STRING, NULL,                            0,                                                       0                 },
+                { "Description", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string,   offsetof(StartTransientContextParameters, description),  SD_JSON_NULLABLE  },
+                { "Tags",        SD_JSON_VARIANT_ARRAY,  dispatch_transient_tags,         offsetof(StartTransientContextParameters, tags),         SD_JSON_NULLABLE  },
+                { "CollectMode", SD_JSON_VARIANT_STRING, dispatch_collect_mode,           offsetof(StartTransientContextParameters, collect_mode), SD_JSON_NULLABLE  },
+                { "Exec",        SD_JSON_VARIANT_OBJECT, dispatch_transient_exec_context, 0,                                                       SD_JSON_NULLABLE  },
+                { "Kill",        SD_JSON_VARIANT_OBJECT, dispatch_transient_kill,         0,                                                       SD_JSON_NULLABLE  },
+                { "Service",     SD_JSON_VARIANT_OBJECT, dispatch_transient_service,      0,                                                       SD_JSON_NULLABLE  },
+                { "Scope",       SD_JSON_VARIANT_OBJECT, dispatch_transient_scope,        0,                                                       SD_JSON_NULLABLE  },
+                { "CGroup",      SD_JSON_VARIANT_OBJECT, dispatch_transient_cgroup,       0,                                                       SD_JSON_NULLABLE  },
         };
         /* Build dispatch table only once, it's constant. */
         static sd_json_dispatch_field context_dispatch[ELEMENTSOF(base_context_dispatch) + _UNIT_DEPENDENCY_MAX + 1] = {};
@@ -788,6 +1028,7 @@ static int dispatch_transient_context(const char *name, sd_json_variant *variant
                                 .type = SD_JSON_VARIANT_ARRAY,
                                 .callback = dispatch_dependency,
                                 .offset = offsetof(StartTransientContextParameters, dependencies[dep]),
+                                .flags = SD_JSON_NULLABLE,
                         };
                 }
                 context_dispatch_set = true;
@@ -800,30 +1041,44 @@ static int dispatch_transient_context(const char *name, sd_json_variant *variant
         /* Don't propagate the caller's flags (in particular SD_JSON_MANDATORY from the outer 'context'
          * field) into the nested dispatch, otherwise every inner field becomes mandatory. */
         r = sd_json_dispatch_full(variant, context_dispatch, /* bad= */ NULL, /* flags= */ 0, &p->context, &bad_field);
-        if (r == -EADDRNOTAVAIL && !isempty(bad_field)) {
-                /* A UnitContext field that exists in the schema but is not settable at creation time: stash
-                 * the name so the caller can map this to io.systemd.Unit.PropertyNotSupported. If the
-                 * unknown field lives inside the nested Exec object, compose a dotted name to identify the
-                 * actual sub-property. */
-                if (streq(bad_field, "Exec") && !isempty(p->context.bad_exec_field))
-                        p->unsupported_property = strjoin("Exec.", p->context.bad_exec_field);
-                else if (streq(bad_field, "Kill") && !isempty(p->context.bad_kill_field))
-                        p->unsupported_property = strjoin("Kill.", p->context.bad_kill_field);
-                else if (streq(bad_field, "Service") && !isempty(p->context.bad_service_field))
-                        p->unsupported_property = strjoin("Service.", p->context.bad_service_field);
-                else if (streq(bad_field, "Scope") && !isempty(p->context.bad_scope_field))
-                        p->unsupported_property = strjoin("Scope.", p->context.bad_scope_field);
-                else if (streq(bad_field, "CGroup") && !isempty(p->context.bad_cgroup_field))
-                        p->unsupported_property = strjoin("CGroup.", p->context.bad_cgroup_field);
-                else
-                        p->unsupported_property = strdup(bad_field);
-                if (!p->unsupported_property)
-                        return -ENOMEM;
+        if (r < 0) {
+                sd_bus_error_move(&p->bus_error, &p->context.bus_error);
+                if (bad_field)
+                        varlink_propagate_bad_field(bad_field, p->context.bad_field, &p->bad_field);
         }
         return r;
 }
 
-static int transient_unit_apply_properties(Unit *u, StartTransientContextParameters *p, const char **reterr_field) {
+static int apply_tags(Unit *u, char *const *add_tags) {
+        int r;
+
+        assert(u);
+
+        if (!add_tags)
+                return 0;
+
+        if (strv_isempty(add_tags)) {
+                u->tags = strv_free(u->tags);
+                unit_write_setting(u, UNIT_RUNTIME, "Tags", "Tags=");
+                return 0;
+        }
+
+        _cleanup_strv_free_ char **tags = NULL;
+        r = object_tags_edit(u->tags, add_tags, /* remove= */ NULL, &tags);
+        if (r == -E2BIG)
+                return log_debug_errno(r, "Too many unit tags.");
+        if (r < 0)
+                return r;
+
+        strv_free_and_replace (u->tags, tags);
+
+        STRV_FOREACH(tag, add_tags)
+                unit_write_settingf(u, UNIT_RUNTIME, "Tags", "Tags=%s", *tag);
+
+        return 0;
+}
+
+static int transient_unit_apply_properties(Unit *u, StartTransientContextParameters *p, char **reterr_bad_field) {
         int r;
 
         assert(u);
@@ -836,10 +1091,14 @@ static int transient_unit_apply_properties(Unit *u, StartTransientContextParamet
                 unit_write_settingf(u, UNIT_RUNTIME|UNIT_ESCAPE_SPECIFIERS, "Description", "Description=%s", p->description);
         }
 
-        if (p->collect_mode >= 0) {
-                u->collect_mode = p->collect_mode;
-                unit_write_settingf(u, UNIT_RUNTIME, "CollectMode", "CollectMode=%s", collect_mode_to_string(p->collect_mode));
+        r = apply_tags(u, p->tags);
+        if (r < 0) {
+                varlink_propagate_bad_field("Tags", /* child_bad_field= */ NULL, reterr_bad_field);
+                return r;
         }
+
+        varlink_apply_enum_collect_mode(u, "CollectMode", &u->collect_mode, p->collect_mode,
+                                        /* refuse= */ NULL, UNIT_RUNTIME);
 
         for (UnitDependency dep_type = 0; dep_type < _UNIT_DEPENDENCY_MAX; dep_type++) {
                 if (!unit_dependency_can_be_transient(dep_type))
@@ -847,12 +1106,9 @@ static int transient_unit_apply_properties(Unit *u, StartTransientContextParamet
 
                 const char *dep_type_name = unit_dependency_to_string(dep_type);
                 STRV_FOREACH(dep, p->dependencies[dep_type]) {
-                        r = unit_add_dependency_by_name(u, dep_type, *dep, true, UNIT_DEPENDENCY_FILE);
-                        if (r < 0) {
-                                if (reterr_field)
-                                        *reterr_field = dep_type_name;
-                                return r;
-                        }
+                        r = unit_add_dependency_by_name(u, dep_type, *dep, /* add_reference= */ true, UNIT_DEPENDENCY_FILE);
+                        if (r < 0)
+                                return varlink_propagate_bad_field_errno(r, dep_type_name, /* child_bad_field= */ NULL, reterr_bad_field);
 
                         _cleanup_free_ char *label = strjoin(dep_type_name, "-", *dep);
                         if (!label)
@@ -883,6 +1139,8 @@ static int varlink_reply_or_watch_unit_job(
                 bool notify_job_changes,
                 bool notify_unit_changes) {
 
+        int r;
+
         assert(link);
         assert(u);
         assert(j);
@@ -901,7 +1159,12 @@ static int varlink_reply_or_watch_unit_job(
          * so reject the second one instead of clobbering the first. */
         /* TODO: support multiple watchers. */
         if (j->varlink || (notify_unit_changes && u->varlink_unit_change))
-                return sd_varlink_error(link, VARLINK_ERROR_UNIT_ALREADY_BEING_WATCHED, NULL);
+                return sd_varlink_error(link, VARLINK_ERROR_UNIT_ALREADY_BEING_WATCHED, /* parameters= */ NULL);
+
+        /* Keep the method call around across reexecution, job_serialize() takes care of it */
+        r = sd_varlink_set_serialize_pending(link, true);
+        if (r < 0)
+                return r;
 
         j->varlink = sd_varlink_ref(link);
         j->varlink_notify_job_changes = notify_job_changes;
@@ -911,10 +1174,13 @@ static int varlink_reply_or_watch_unit_job(
         /* Send initial job state notification if requested. Unit state change notifications are not sent
          * here; they will arrive via varlink_unit_send_change_signal() when the unit actually transitions,
          * matching D-Bus PropertiesChanged behavior. */
-        if (notify_job_changes)
-                return sd_varlink_notifybo(
+        if (notify_job_changes) {
+                r = sd_varlink_notifybo(
                                 link,
                                 SD_JSON_BUILD_PAIR_CALLBACK("job", job_build_json, j));
+                if (r < 0)
+                        log_unit_debug_errno(u, r, "Failed to send varlink job notification, ignoring: %m");
+        }
 
         return 0;
 }
@@ -959,19 +1225,38 @@ static int dispatch_unit_names(const char *name, sd_json_variant *variant, sd_js
         return strv_free_and_replace(*ret, l);
 }
 
+static int prepare_unit_names(sd_varlink *link, char **names) {
+        int r;
+
+        assert(link);
+
+        /* Callers without privileges get a polkit query for each unit, and every answer restarts the method
+         * call, so bound the work they can ask for. */
+        if (strv_length(names) > MANAGER_MAX_POLKIT_NAMES) {
+                r = varlink_check_peer_privilege(link);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        return sd_varlink_error_invalid_parameter_name(link, "names");
+        }
+
+        strv_uniq(names);
+        return 0;
+}
+
 int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "names",             SD_JSON_VARIANT_ARRAY,   dispatch_unit_names,       offsetof(EnqueueJobParameters, names),               SD_JSON_MANDATORY },
                 { "jobType",           SD_JSON_VARIANT_STRING,  dispatch_job_type,         offsetof(EnqueueJobParameters, job_type),            SD_JSON_MANDATORY },
-                { "mode",              SD_JSON_VARIANT_STRING,  dispatch_job_mode,         offsetof(EnqueueJobParameters, mode),                0                 },
-                { "notifyJobChanges",  SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate, offsetof(EnqueueJobParameters, notify_job_changes),  0                 },
-                { "notifyUnitChanges", SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate, offsetof(EnqueueJobParameters, notify_unit_changes), 0                 },
+                { "mode",              SD_JSON_VARIANT_STRING,  dispatch_job_mode,         offsetof(EnqueueJobParameters, mode),                SD_JSON_NULLABLE  },
+                { "notifyJobChanges",  SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate, offsetof(EnqueueJobParameters, notify_job_changes),  SD_JSON_NULLABLE  },
+                { "notifyUnitChanges", SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate, offsetof(EnqueueJobParameters, notify_unit_changes), SD_JSON_NULLABLE  },
                 {}
         };
 
         _cleanup_(enqueue_job_parameters_done) EnqueueJobParameters p = {
                 .job_type = _JOB_TYPE_INVALID,
-                .mode = JOB_REPLACE,
+                .mode = _JOB_MODE_INVALID,
                 .notify_job_changes = -1,
                 .notify_unit_changes = -1,
         };
@@ -986,35 +1271,40 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
         if (r != 0)
                 return r;
 
+        if (p.mode < 0)
+                p.mode = JOB_REPLACE;
+
+        r = prepare_unit_names(link, p.names);
+        if (r != 0)
+                return r;
+
         size_t n = strv_length(p.names);
         bool notify = p.notify_job_changes > 0 || p.notify_unit_changes > 0;
 
         if ((n > 1 || notify) && !FLAGS_SET(flags, SD_VARLINK_METHOD_MORE))
-                return sd_varlink_error(link, SD_VARLINK_ERROR_EXPECTED_MORE, NULL);
+                return sd_varlink_error(link, SD_VARLINK_ERROR_EXPECTED_MORE, /* parameters= */ NULL);
 
         /* A notification stream currently tracks only one job and unit. */
         if (n > 1 && notify)
-                return sd_varlink_error(link, SD_VARLINK_ERROR_OPERATION_NOT_SUPPORTED, NULL);
+                return sd_varlink_error(link, SD_VARLINK_ERROR_OPERATION_NOT_SUPPORTED, /* parameters= */ NULL);
 
-        const char **details = n == 1 ?
-                (const char**) STRV_MAKE(
-                                "unit", p.names[0],
-                                "verb", job_type_to_string(p.job_type),
-                                "polkit.message", N_("Authentication is required to manage unit '$(unit)'."),
-                                "polkit.gettext_domain", GETTEXT_PACKAGE) :
-                (const char**) STRV_MAKE(
-                                "verb", job_type_to_string(p.job_type),
-                                "polkit.message", N_("Authentication is required to manage system services or other units."),
-                                "polkit.gettext_domain", GETTEXT_PACKAGE);
+        /* Resolve aliases before authorization, and pass the canonical unit name to polkit. */
+        STRV_FOREACH(name, p.names) {
+                Unit *u;
 
-        r = varlink_verify_polkit_async(
-                        link,
-                        manager->system_bus,
-                        "org.freedesktop.systemd1.manage-units",
-                        details,
-                        &manager->polkit_registry);
-        if (r <= 0)
-                return r;
+                r = load_unit_and_check(link, manager, *name, &u);
+                if (r < 0)
+                        return r;
+
+                const UnitPolkitDetails details = {
+                        .unit = u,
+                        .verb = job_type_to_string(p.job_type),
+                        .message = N_("Authentication is required to manage unit '$(unit)'."),
+                };
+                r = varlink_verify_manage_units_async(link, manager, &details);
+                if (r <= 0)
+                        return r;
+        }
 
         Unit *first = NULL;
         STRV_FOREACH(name, p.names) {
@@ -1026,11 +1316,11 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
 
                 r = mac_selinux_unit_access_check_varlink(u, link, job_type_to_access_method(p.job_type));
                 if (r < 0)
-                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, NULL);
+                        return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
 
                 /* Reject an occupied unit subscription before enqueuing jobs. */
                 if (p.notify_unit_changes > 0 && u->varlink_unit_change)
-                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_ALREADY_BEING_WATCHED, NULL);
+                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_ALREADY_BEING_WATCHED, /* parameters= */ NULL);
 
                 if (!first)
                         first = u;
@@ -1048,7 +1338,7 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
         }
 
         /* Multiple units: enqueue all jobs in a single transaction */
-        _cleanup_set_free_ Set *jobs = set_new(NULL);
+        _cleanup_set_free_ Set *jobs = set_new(/* hash_ops= */ NULL);
         if (!jobs)
                 return -ENOMEM;
 
@@ -1082,19 +1372,41 @@ int vl_method_enqueue_unit_job(sd_varlink *link, sd_json_variant *parameters, sd
         return 0;
 }
 
+static int varlink_error_unit_invalid_parameter(sd_varlink *link, const char *bad_field, const char *child_bad_field) {
+        _cleanup_free_ char *bad_field_path = NULL;
+        varlink_propagate_bad_field(bad_field, child_bad_field, &bad_field_path);
+        return sd_varlink_error_invalid_parameter_name(link, bad_field_path ?: bad_field);
+}
+
+static int varlink_error_unit_property_not_supported(sd_varlink *link, const char *bad_field, const char *child_bad_field) {
+        _cleanup_free_ char *bad_field_path = NULL;
+
+        varlink_propagate_bad_field(bad_field, child_bad_field, &bad_field_path);
+        return sd_varlink_errorbo(
+                        link,
+                        VARLINK_ERROR_UNIT_PROPERTY_NOT_SUPPORTED,
+                        SD_JSON_BUILD_PAIR_STRING("property", bad_field_path ?: bad_field));
+}
+
 int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
-        static const sd_json_dispatch_field dispatch_table[] = {
-                { "context",            SD_JSON_VARIANT_OBJECT,  dispatch_transient_context, 0,                                                       SD_JSON_MANDATORY },
-                { "mode",               SD_JSON_VARIANT_STRING,  dispatch_job_mode,          offsetof(StartTransientParameters, mode),                0                 },
-                { "notifyJobChanges",   SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate,  offsetof(StartTransientParameters, notify_job_changes),  0                 },
-                { "notifyUnitChanges",  SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate,  offsetof(StartTransientParameters, notify_unit_changes), 0                 },
+        static const sd_json_dispatch_field dispatch_table_preauth[] = {
+                { "context", SD_JSON_VARIANT_OBJECT, dispatch_transient_context_preauth, 0, SD_JSON_MANDATORY },
+                {}
+        };
+
+        static const sd_json_dispatch_field dispatch_table_postauth[] = {
+                { "context",            SD_JSON_VARIANT_OBJECT,  dispatch_transient_context_postauth, 0,                                              SD_JSON_MANDATORY },
+                { "mode",               SD_JSON_VARIANT_STRING,  dispatch_job_mode,          offsetof(StartTransientParameters, mode),                SD_JSON_NULLABLE  },
+                { "notifyJobChanges",   SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate,  offsetof(StartTransientParameters, notify_job_changes),  SD_JSON_NULLABLE  },
+                { "notifyUnitChanges",  SD_JSON_VARIANT_BOOLEAN, sd_json_dispatch_tristate,  offsetof(StartTransientParameters, notify_unit_changes), SD_JSON_NULLABLE  },
                 {}
         };
 
         _cleanup_(sd_bus_error_free) sd_bus_error bus_error = SD_BUS_ERROR_NULL;
         _cleanup_(start_transient_parameters_done) StartTransientParameters p = {};
+        _cleanup_free_ char *child_bad_field = NULL;
         Manager *manager = ASSERT_PTR(userdata);
-        const char *bad_field = NULL;
+        const char *bad_field;
         Unit *u;
         int r;
 
@@ -1107,47 +1419,50 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
         if (r < 0)
                 return r;
 
-        r = sd_json_dispatch_full(parameters, dispatch_table, /* bad= */ NULL, /* flags= */ 0, &p, &bad_field);
+        /* SD_JSON_ALLOW_EXTENSIONS leaves the other method parameters for the post-auth dispatch,
+         * which will validate them and reject unknown fields. */
+        r = sd_json_dispatch_full(parameters, dispatch_table_preauth, /* bad= */ NULL, SD_JSON_ALLOW_EXTENSIONS, &p, &bad_field);
+        if (r == -EMEDIUMTYPE)
+                return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, /* parameters= */ NULL);
         if (r < 0) {
-                /* An unknown field in 'context' maps to PropertyNotSupported (the field is defined in the
-                 * UnitContext schema but cannot be set at creation time). Anything else is a bad parameter. */
-                if (streq_ptr(bad_field, "context") && r == -EADDRNOTAVAIL && p.unsupported_property)
-                        return sd_varlink_errorbo(
-                                        link,
-                                        "io.systemd.Unit.PropertyNotSupported",
-                                        SD_JSON_BUILD_PAIR_STRING("property", p.unsupported_property));
+                if (sd_bus_error_is_set(&p.bus_error))
+                        return varlink_reply_bus_error(link, r, &p.bus_error);
                 if (bad_field)
-                        return sd_varlink_error_invalid_parameter_name(link, bad_field);
+                        return varlink_error_unit_invalid_parameter(link, bad_field, p.bad_field);
+
                 return r;
         }
 
-        /* Pre-check unit type early and return targeted varlink error as manager_setup_transient_unit() the
-         * too generic SD_BUS_ERROR_INVALID_ARGS. */
-        UnitType t = unit_name_to_type(p.context.id);
-        if (t < 0)
-                return sd_varlink_error_invalid_parameter_name(link, "context");
-        if (!unit_vtable[t]->can_transient)
-                return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, NULL);
-
-        r = varlink_verify_polkit_async(
-                        link,
-                        manager->system_bus,
-                        "org.freedesktop.systemd1.manage-units",
-                        (const char**) STRV_MAKE(
-                                        "unit", p.context.id,
-                                        "verb", "start",
-                                        "polkit.message", N_("Authentication is required to start transient unit '$(unit)'."),
-                                        "polkit.gettext_domain", GETTEXT_PACKAGE),
-                        &manager->polkit_registry);
+        const UnitPolkitDetails details = {
+                .id = p.context.id,
+                .verb = "start",
+                .message = N_("Authentication is required to start transient unit '$(unit)'."),
+        };
+        r = varlink_verify_manage_units_async(link, manager, &details);
         if (r <= 0)
                 return r;
 
+        r = sd_json_dispatch_full(parameters, dispatch_table_postauth, /* bad= */ NULL, /* flags= */ 0, &p, &bad_field);
+        if (r < 0) {
+                if (sd_bus_error_is_set(&p.bus_error))
+                        return varlink_reply_bus_error(link, r, &p.bus_error);
+                if (bad_field) {
+                        if (r == -EADDRNOTAVAIL)
+                                return varlink_error_unit_property_not_supported(link, bad_field, p.bad_field);
+
+                        return varlink_error_unit_invalid_parameter(link, bad_field, p.bad_field);
+                }
+                return r;
+        }
+
+        if (p.mode < 0)
+                p.mode = JOB_REPLACE;
+
         /* Resolve stdio fd indices against the fds attached to this method call before the unit exists,
          * so a failure (bad index, wrong access mode) doesn't leave a half-configured transient unit. */
-        bad_field = NULL;
-        r = transient_service_resolve_stdio_fds(link, p.context.service, &bad_field);
+        r = transient_service_resolve_stdio_fds(link, p.context.service, &child_bad_field);
         if (IN_SET(r, -ENXIO, -EPROTOTYPE, -EBADFD, -EISDIR)) /* bad index or unsuitable fd */
-                return sd_varlink_error_invalid_parameter_name(link, bad_field ?: "Service");
+                return varlink_error_unit_invalid_parameter(link, "context.Service", child_bad_field);
         if (r < 0)
                 return sd_varlink_error_errno(link, r);
 
@@ -1156,10 +1471,9 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
                 return varlink_reply_bus_error(link, r, &bus_error);
 
         /* Apply unit-level properties from context */
-        bad_field = NULL;
-        r = transient_unit_apply_properties(u, &p.context, &bad_field);
+        r = transient_unit_apply_properties(u, &p.context, &child_bad_field);
         if (r == -EINVAL)
-                return sd_varlink_error_invalid_parameter_name(link, bad_field ?: "context");
+                return varlink_error_unit_invalid_parameter(link, "context", child_bad_field);
         if (r < 0)
                 return sd_varlink_error_errno(link, r);
 
@@ -1167,12 +1481,11 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
         if (p.context.exec) {
                 ExecContext *c = unit_get_exec_context(u);
                 if (!c)
-                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, NULL);
+                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, /* parameters= */ NULL);
 
-                bad_field = NULL;
-                r = transient_exec_context_apply_properties(u, c, p.context.exec, &bad_field);
+                r = transient_exec_context_apply_properties(u, c, p.context.exec, &child_bad_field);
                 if (r == -EINVAL)
-                        return sd_varlink_error_invalid_parameter_name(link, bad_field ?: "Exec");
+                        return varlink_error_unit_invalid_parameter(link, "context.Exec", child_bad_field);
                 if (r < 0)
                         return sd_varlink_error_errno(link, r);
         }
@@ -1182,7 +1495,7 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
         if (p.context.kill) {
                 KillContext *k = unit_get_kill_context(u);
                 if (!k)
-                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, NULL);
+                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, /* parameters= */ NULL);
 
                 r = transient_kill_context_apply_properties(u, k, p.context.kill);
                 if (r < 0)
@@ -1193,12 +1506,11 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
         if (p.context.cgroup) {
                 CGroupContext *cc = unit_get_cgroup_context(u);
                 if (!cc)
-                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, NULL);
+                        return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, /* parameters= */ NULL);
 
-                bad_field = NULL;
-                r = transient_cgroup_context_apply_properties(u, cc, p.context.cgroup, &bad_field);
+                r = transient_cgroup_context_apply_properties(u, cc, p.context.cgroup, &child_bad_field);
                 if (r == -EINVAL)
-                        return sd_varlink_error_invalid_parameter_name(link, bad_field ?: "CGroup");
+                        return varlink_error_unit_invalid_parameter(link, "context.CGroup", child_bad_field);
                 if (r < 0)
                         return sd_varlink_error_errno(link, r);
         }
@@ -1206,25 +1518,23 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
         /* Apply service-specific properties from context.Service */
         Service *service = SERVICE(u);
         if (service && p.context.service) {
-                bad_field = NULL;
-                r = transient_service_apply_properties(service, p.context.service, &bad_field);
+                r = transient_service_apply_properties(service, p.context.service, &child_bad_field);
                 if (r == -EINVAL)
-                        return sd_varlink_error_invalid_parameter_name(link, bad_field ?: "Service");
+                        return varlink_error_unit_invalid_parameter(link, "context.Service", child_bad_field);
                 if (r < 0)
                         return sd_varlink_error_errno(link, r);
         } else if (p.context.service)
-                return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, NULL);
+                return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, /* parameters= */ NULL);
 
         Scope *scope = SCOPE(u);
         if (scope) {
-                bad_field = NULL;
-                r = transient_scope_apply_properties(scope, p.context.scope, link, &bad_field, &bus_error);
+                r = transient_scope_apply_properties(scope, p.context.scope, link, &child_bad_field, &bus_error);
                 if (r == -EINVAL)
-                        return sd_varlink_error_invalid_parameter_name(link, bad_field ?: "Scope");
+                        return varlink_error_unit_invalid_parameter(link, "context.Scope", child_bad_field);
                 if (r < 0)
                         return varlink_reply_bus_error(link, r, &bus_error);
         } else if (p.context.scope)
-                return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, NULL);
+                return sd_varlink_error(link, VARLINK_ERROR_UNIT_TYPE_NOT_SUPPORTED, /* parameters= */ NULL);
 
         unit_add_to_load_queue(u);
         manager_dispatch_load_queue(manager);
@@ -1232,7 +1542,7 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
         if (u->load_state == UNIT_BAD_SETTING)
                 return sd_varlink_error_invalid_parameter_name(link, "context");
         if (!UNIT_IS_LOAD_COMPLETE(u->load_state))
-                return sd_varlink_error(link, VARLINK_ERROR_UNIT_NO_SUCH_UNIT, NULL);
+                return sd_varlink_error(link, VARLINK_ERROR_UNIT_NO_SUCH_UNIT, /* parameters= */ NULL);
 
         Job *j;
         r = varlink_unit_queue_job_one(
@@ -1255,12 +1565,13 @@ int vl_method_start_transient_unit(sd_varlink *link, sd_json_variant *parameters
 }
 
 typedef struct UnitSetPropertiesParameters {
-        const char *unsupported_property; /* For error reporting */
         const char *name;
         bool runtime;
 
-        bool markers_found;
+        bool markers_set;
         unsigned markers, markers_mask;
+
+        const char *bad_field; /* For error reporting */
 } UnitSetPropertiesParameters;
 
 static int parse_unit_markers(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
@@ -1295,7 +1606,7 @@ static int parse_unit_markers(const char *name, sd_json_variant *variant, sd_jso
 
         p->markers = settings;
         p->markers_mask = mask;
-        p->markers_found = true;
+        p->markers_set = true;
 
         return 0;
 }
@@ -1305,16 +1616,9 @@ static int unit_dispatch_properties(const char *name, sd_json_variant *variant, 
                 { "Markers", SD_JSON_VARIANT_ARRAY, parse_unit_markers, 0, 0 },
                 {}
         };
-        UnitSetPropertiesParameters *p = ASSERT_PTR(userdata);
-        const char *bad_field = NULL;
-        int r;
 
-        r = sd_json_dispatch_full(variant, dispatch_table, /* bad= */ NULL, flags, userdata, &bad_field);
-        if (r == -EADDRNOTAVAIL && !isempty(bad_field))
-                /* When properties contains a valid field, but that we don't currently support, make sure to
-                 * return the offending property, rather than generic invalid argument. */
-                p->unsupported_property = bad_field;
-        return r;
+        UnitSetPropertiesParameters *p = ASSERT_PTR(userdata);
+        return sd_json_dispatch_full(variant, dispatch_table, /* bad= */ NULL, flags, userdata, &p->bad_field);
 }
 
 int vl_method_set_unit_properties(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
@@ -1336,17 +1640,20 @@ int vl_method_set_unit_properties(sd_varlink *link, sd_json_variant *parameters,
 
         r = sd_json_dispatch_full(parameters, dispatch_table, /* bad= */ NULL, /* flags= */ 0, &p, &bad_field);
         if (r < 0) {
-                /* When properties contains a valid field, but that we don't currently support, make sure to
-                 * return a specific error, rather than generic invalid argument. */
-                if (streq_ptr(bad_field, "properties") && r == -EADDRNOTAVAIL)
-                        return sd_varlink_errorbo(
-                                link,
-                                "io.systemd.Unit.PropertyNotSupported",
-                                SD_JSON_BUILD_PAIR_CONDITION(!!p.unsupported_property, "property", SD_JSON_BUILD_STRING(p.unsupported_property)));
-                if (bad_field)
-                        return sd_varlink_error_invalid_parameter_name(link, bad_field);
+                if (bad_field) {
+                        /* When properties contains a valid field, but that we don't currently support, make sure to
+                         * return a specific error, rather than generic invalid argument. */
+                        if (r == -EADDRNOTAVAIL)
+                                return varlink_error_unit_property_not_supported(link, bad_field, p.bad_field);
+
+                        return varlink_error_unit_invalid_parameter(link, bad_field, p.bad_field);
+                }
                 return r;
         }
+
+        /* Only Markers is supported, and it cannot be persisted as unit configuration. */
+        if (!p.runtime)
+                return varlink_error_unit_property_not_supported(link, "runtime", /* child_bad_field= */ NULL);
 
         r = load_unit_and_check(link, manager, p.name, &unit);
         if (r < 0)
@@ -1354,19 +1661,27 @@ int vl_method_set_unit_properties(sd_varlink *link, sd_json_variant *parameters,
 
         r = mac_selinux_unit_access_check_varlink(unit, link, "start");
         if (r < 0)
-                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, NULL);
+                return sd_varlink_error(link, SD_VARLINK_ERROR_PERMISSION_DENIED, /* parameters= */ NULL);
 
-        r = varlink_verify_polkit_async(
-                        link,
-                        manager->system_bus,
-                        "org.freedesktop.systemd1.manage-units",
-                        /* details= */ NULL,
-                        &manager->polkit_registry);
+        const UnitPolkitDetails details = {
+                .unit = unit,
+                .verb = "set-property",
+                .message = N_("Authentication is required to set properties on '$(unit)'."),
+        };
+        r = varlink_verify_manage_units_async(link, manager, &details);
         if (r <= 0)
                 return r;
 
-        if (p.markers_found)
-                unit->markers = unit_normalize_markers((unit->markers & ~p.markers_mask), p.markers);
+        if (p.markers_set) {
+                /* If the unit is not active or activating, setting needs-restart should be noop. */
+                if (FLAGS_SET(p.markers, 1u << UNIT_MARKER_NEEDS_RESTART) &&
+                    !UNIT_IS_ACTIVE_OR_ACTIVATING(unit_active_state(unit))) {
+                        log_unit_debug(unit, "Ignoring needs-restart marker: unit is not active.");
+                        p.markers &= ~(1u << UNIT_MARKER_NEEDS_RESTART);
+                }
 
-        return sd_varlink_reply(link, NULL);
+                unit->markers = unit_normalize_markers((unit->markers & ~p.markers_mask), p.markers);
+        }
+
+        return sd_varlink_reply(link, /* parameters= */ NULL);
 }

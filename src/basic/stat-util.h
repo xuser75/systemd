@@ -19,6 +19,7 @@ int is_dir(const char *path, bool follow);
 
 int stat_verify_symlink(const struct stat *st);
 int fd_verify_symlink(int fd);
+int is_symlink_at(int fd, const char *path);
 int is_symlink(const char *path);
 
 int stat_verify_socket(const struct stat *st);
@@ -53,7 +54,7 @@ static inline bool null_or_empty(struct stat *st) {
 int null_or_empty_path_with_root(const char *fn, const char *root);
 
 static inline int null_or_empty_path(const char *fn) {
-        return null_or_empty_path_with_root(fn, NULL);
+        return null_or_empty_path_with_root(fn, /* root= */ NULL);
 }
 
 typedef enum XStatXFlags {
@@ -76,7 +77,7 @@ static inline int xstatx(
                 unsigned mandatory_mask,
                 struct statx *ret) {
 
-        return xstatx_full(fd, path, statx_flags, 0, mandatory_mask, 0, 0, ret);
+        return xstatx_full(fd, path, statx_flags, /* xstatx_flags= */ 0, mandatory_mask, /* optional_mask= */ 0, /* mandatory_attributes= */ 0, ret);
 }
 
 int fd_is_read_only_fs(int fd);
@@ -87,8 +88,9 @@ static inline int inode_same(const char *filea, const char *fileb, int flags) {
         return inode_same_at(AT_FDCWD, filea, AT_FDCWD, fileb, flags);
 }
 static inline int fd_inode_same(int fda, int fdb) {
-        return inode_same_at(fda, NULL, fdb, NULL, AT_EMPTY_PATH);
+        return inode_same_at(fda, /* filea= */ NULL, fdb, /* fileb= */ NULL, AT_EMPTY_PATH);
 }
+int fd_is_dev_null(int fd);
 
 /* The .f_type field of struct statfs is really weird defined on
  * different archs. Let's give its type a name. */
@@ -97,7 +99,7 @@ typedef typeof_field(struct statfs, f_type) statfs_f_type_t;
 bool is_fs_type(const struct statfs *s, statfs_f_type_t magic_value) _pure_;
 int is_fs_type_at(int dir_fd, const char *path, statfs_f_type_t magic_value);
 static inline int fd_is_fs_type(int fd, statfs_f_type_t magic_value) {
-        return is_fs_type_at(fd, NULL, magic_value);
+        return is_fs_type_at(fd, /* path= */ NULL, magic_value);
 }
 static inline int path_is_fs_type(const char *path, statfs_f_type_t magic_value) {
         return is_fs_type_at(AT_FDCWD, path, magic_value);
@@ -110,7 +112,6 @@ int fd_is_temporary_fs(int fd);
 int fd_is_network_fs(int fd);
 
 int path_is_temporary_fs(const char *path);
-int path_is_network_fs(const char *path);
 
 /* Because statfs.t_type can be int on some architectures, we have to cast
  * the const magic to the type, otherwise the compiler warns about

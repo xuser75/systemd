@@ -48,11 +48,47 @@ assert_neq() (
     fi
 )
 
+assert_empty() (
+    set +ex
+
+    if [[ -n "${1?}" ]]; then
+        echo "FAIL: expected an empty string, actual: '$1'" >&2
+        exit 1
+    fi
+)
+
+assert_not_empty() (
+    set +ex
+
+    if [[ -z "${1?}" ]]; then
+        echo "FAIL: expected a non-empty string" >&2
+        exit 1
+    fi
+)
+
+assert_lt() (
+    set +ex
+
+    if [[ "${1:?}" -ge "${2:?}" ]]; then
+        echo "FAIL: '$1' >= '$2'" >&2
+        exit 1
+    fi
+)
+
 assert_le() (
     set +ex
 
     if [[ "${1:?}" -gt "${2:?}" ]]; then
         echo "FAIL: '$1' > '$2'" >&2
+        exit 1
+    fi
+)
+
+assert_gt() (
+    set +ex
+
+    if [[ "${1:?}" -le "${2:?}" ]]; then
+        echo "FAIL: '$1' <= '$2'" >&2
         exit 1
     fi
 )
@@ -181,6 +217,17 @@ coverage_create_nspawn_dropin() {
     echo -ne "[Files]\nBind=$COVERAGE_BUILD_DIR\n" >"/run/systemd/nspawn/${container:?}.nspawn"
 }
 
+dummy_container_has() {
+    local binary="${1:?}"
+
+    if [[ ! -f "/usr/share/TEST-13-NSPAWN-container-template/$binary" ]]; then
+        echo "No $binary in the container template" >>/skipped
+        return 1
+    fi
+
+    return 0
+}
+
 create_dummy_container() {
     local root="${1:?}"
 
@@ -284,6 +331,83 @@ openssl_supports_kdf() {
     openssl kdf -keylen 16 -kdfopt digest:SHA2-256 -kdfopt key:foo -out /dev/null "$kdf"
 }
 
+# Read one field of os-release, e.g. os_release_field ID_LIKE, falling back to
+# /usr/lib/os-release.
+os_release_field() {
+    local field="${1:?}" os_release=/etc/os-release
+
+    [[ -e $os_release ]] || os_release=/usr/lib/os-release
+    # shellcheck disable=SC1090
+    (. "$os_release" 2>/dev/null; echo "${!field:-}")
+}
+
+# Check whether the ID field in os-release matches one of the given IDs, e.g.
+# os_release_id_is ubuntu debian. Returns 1 if it matches none of them, and 2 when no ID is
+# given.
+os_release_id_is() {
+    local expected id
+
+    if [[ $# -eq 0 ]]; then
+        echo "At least one distribution ID is required" >&2
+        return 2
+    fi
+
+    id="$(os_release_field ID)"
+
+    for expected in "$@"; do
+        if [[ "$id" == "$expected" ]]; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+# Check whether the ID_LIKE field in os-release contains one of the given IDs, e.g.
+# os_release_id_like alpine. Returns 1 if it contains none of them, and 2 when no ID is
+# given.
+os_release_id_like() {
+    local expected item like
+
+    if [[ $# -eq 0 ]]; then
+        echo "At least one distribution ID is required" >&2
+        return 2
+    fi
+
+    like="$(os_release_field ID_LIKE)"
+
+    for item in $like; do
+        for expected in "$@"; do
+            if [[ "$item" == "$expected" ]]; then
+                return 0
+            fi
+        done
+    done
+
+    return 1
+}
+
+# Compare the VERSION_ID field in os-release with the given version, e.g. os_release_version_compare
+# ge 10. The operator is one of lt, le, eq, ne, ge and gt, as accepted by systemd-analyze
+# compare-versions. Returns 1 if VERSION_ID is unset or empty, or the comparison does not hold,
+# and 2 on usage errors.
+os_release_version_compare() {
+    local operator version version_id
+
+    if [[ $# -ne 2 ]]; then
+        echo "Exactly one comparison operator and one version are required" >&2
+        return 2
+    fi
+
+    operator="$1"
+    version="$2"
+
+    version_id="$(os_release_field VERSION_ID)"
+    [[ -n "$version_id" ]] || return 1
+
+    systemd-analyze compare-versions "$version_id" "$operator" "$version"
+}
+
 kernel_supports_lsm() {
     local lsm="${1:?}"
     local items item
@@ -306,10 +430,13 @@ kernel_supports_lsm() {
 machine_supports_verity_keyring() {
     # Requires kernel built with certain kconfigs, as listed in README:
     # https://oracle.github.io/kconfigs/?config=UTS_RELEASE&config=DM_VERITY_VERIFY_ROOTHASH_SIG&config=DM_VERITY_VERIFY_ROOTHASH_SIG_SECONDARY_KEYRING&config=DM_VERITY_VERIFY_ROOTHASH_SIG_PLATFORM_KEYRING&config=IMA_ARCH_POLICY&config=INTEGRITY_MACHINE_KEYRING
-    if grep -q "$(openssl x509 -noout -subject -in /usr/share/mkosi.crt | sed 's/^.*CN=//')" /proc/keys && \
-            ( . /etc/os-release; [ "$ID" != "centos" ] || systemd-analyze compare-versions "$VERSION_ID" ge 10 ) && \
-            ( . /etc/os-release; [ "$ID" != "debian" ] || [ -z "${VERSION_ID:-}" ] || systemd-analyze compare-versions "$VERSION_ID" ge 13 ) && \
-            ( . /etc/os-release; [ "$ID" != "ubuntu" ] || systemd-analyze compare-versions "$VERSION_ID" ge 24.04 ) && \
+    # Only the keyrings dm-verity consults count, .fs-verity holds the same certificate without implying
+    # verity signature support
+    if { keyctl list %:.dm-verity; keyctl list %:.platform; keyctl list %:.machine; keyctl list %:.secondary_trusted_keys; :; } 2>/dev/null |
+            grep -F "$(openssl x509 -noout -subject -in /usr/share/mkosi.crt | sed 's/^.*CN=//')" >/dev/null && \
+            ( ! os_release_id_is centos || os_release_version_compare ge 10 ) && \
+            ( ! os_release_id_is debian || ! os_release_version_compare lt 13 ) && \
+            ( ! os_release_id_is ubuntu || os_release_version_compare ge 24.04 ) && \
             systemd-analyze compare-versions "$(cryptsetup --version | sed 's/^cryptsetup \([0-9]*\.[0-9]*\.[0-9]*\) .*/\1/')" ge 2.3.0; then
         return 0
     fi
@@ -357,7 +484,10 @@ EOF
         chmod +x "$initdir/opt/script0.sh"
         echo MARKER=1 >"$initdir/usr/lib/systemd/system/some_file"
         mksquashfs "$initdir" /tmp/app0.raw -noappend
-        veritysetup format /tmp/app0.raw /tmp/app0.verity --root-hash-file /tmp/app0.roothash
+        # TEST-50 references the shared verity devices as <hex root hash>-verity, which only fits
+        # in a device-mapper name for small hashes, so pin one explicitly: some distributions
+        # default to SHA-512, whose encoding is too long.
+        veritysetup format /tmp/app0.raw /tmp/app0.verity --hash=sha256 --root-hash-file /tmp/app0.roothash
         openssl smime -sign -nocerts -noattr -binary \
                 -in /tmp/app0.roothash \
                 -inkey /usr/share/mkosi.key \
@@ -376,7 +506,7 @@ EOF
         ) >>"$initdir/etc/extension-release.d/extension-release.conf0"
         echo MARKER_1 >"$initdir/etc/systemd/system/some_file"
         mksquashfs "$initdir" /tmp/conf0.raw -noappend
-        veritysetup format /tmp/conf0.raw /tmp/conf0.verity --root-hash-file /tmp/conf0.roothash
+        veritysetup format /tmp/conf0.raw /tmp/conf0.verity --hash=sha256 --root-hash-file /tmp/conf0.roothash
         openssl smime -sign -nocerts -noattr -binary \
                 -in /tmp/conf0.roothash \
                 -inkey /usr/share/mkosi.key \
@@ -672,7 +802,7 @@ kill_sleep_by_udevd() {
 
     while read -r pid; do
         read -r comm <"/proc/$pid/comm" 2>/dev/null || continue
-        [[ "${comm##*/}" == sleep ]] && pids+=("$pid")
+        [[ "$comm" == sleep ]] && pids+=("$pid")
     done <"/sys/fs/cgroup$(systemctl show -P ControlGroup systemd-udevd.service)/workers/cgroup.procs"
 
     for pid in "${pids[@]}"; do
@@ -688,4 +818,61 @@ device_get_udev_db() {
 
     id=$(udevadm info "$dev" | awk '/^J:/ { print $2 }')
     echo /run/udev/data/"$id"
+}
+
+# Waits until no PTY registered with systemd-ptybrokerd carries the specified string in any column of
+# "ptyctl list" anymore (i.e. as its name, or as its description for PTYs acquired by the service manager on
+# behalf of a unit). Deregistration happens asynchronously, hence poll for it. A failing "ptyctl list" is
+# fatal here, rather than being mistaken for the entry being gone.
+wait_for_pty_deregistration() {
+    local name="${1:?}" listing
+
+    for _ in {1..20}; do
+        listing="$(ptyctl list)"
+        if ! tr -s ' ' '\n' <<<"$listing" | grep -Fx "$name" >/dev/null; then
+            return 0
+        fi
+        sleep .5
+    done
+
+    echo >&2 "PTY '$name' was not deregistered in time:"
+    echo >&2 "$listing"
+    return 1
+}
+
+# Prints the io.systemd.MachineInstance varlink address machined reports for MACHINE.
+# Returns 1 if the machine is unknown or has no control address.
+machine_control_address() {
+    local machine="${1:?}" address
+    address="$(varlinkctl call /run/systemd/machine/io.systemd.Machine \
+        io.systemd.Machine.List "{\"name\":\"$machine\"}" | jq -r '.controlAddress')"
+    [[ -n "$address" && "$address" != null ]] || return 1
+    echo "$address"
+}
+
+# Prints the directory with the built guest image, kernel and initrd from /work/vm-images for
+# tests declaring 'vm-images'. Returns 1 if any file is missing.
+vmspawn_images_dir() {
+    local dir=/work/vm-images f
+    for f in image.raw image.vmlinuz image.initrd; do
+        [[ -f "$dir/$f" ]] || return 1
+    done
+    echo "$dir"
+}
+
+# Prerequisites for launching any guest with systemd-vmspawn in the test environment.
+# Prints the reason and returns 1 if one is missing, so callers can put it in their skip message.
+can_run_vmspawn() {
+    if [[ -v ASAN_OPTIONS ]]; then
+        echo "vmspawn launches QEMU which doesn't work under ASan"
+        return 1
+    fi
+    if ! command -v systemd-vmspawn >/dev/null 2>&1; then
+        echo "systemd-vmspawn not found"
+        return 1
+    fi
+    if ! find_qemu_binary; then
+        echo "QEMU not found"
+        return 1
+    fi
 }

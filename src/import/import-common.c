@@ -6,6 +6,7 @@
 #include "sd-event.h"
 
 #include "acl-util.h"
+#include "alloc-util.h"
 #include "blockdev-util.h"
 #include "capability-util.h"
 #include "compress.h"
@@ -13,7 +14,9 @@
 #include "dissect-image.h"
 #include "fd-util.h"
 #include "fs-util.h"
+#include "hexdecoct.h"
 #include "import-common.h"
+#include "iovec-util.h"
 #include "libarchive-util.h"
 #include "log.h"
 #include "memory-util.h"
@@ -25,6 +28,7 @@
 #include "rm-rf.h"
 #include "selinux-util.h"
 #include "stat-util.h"
+#include "string-util.h"
 #include "tar-util.h"
 #include "tmpfile-util.h"
 
@@ -85,7 +89,7 @@ int import_fork_tar_x(int tree_fd, int userns_fd, PidRef *ret_pid) {
 #endif
 
         TarFlags flags =
-                (userns_fd >= 0 ? TAR_SQUASH_UIDS_ABOVE_64K : 0) |
+                (userns_fd >= 0 ? TAR_SQUASH_UIDS_ABOVE_64K|TAR_SKIP_DEVICE_NODES : 0) |
                 (mac_selinux_use() ? TAR_SELINUX : 0);
 
         _cleanup_close_pair_ int pipefd[2] = EBADF_PAIR;
@@ -125,7 +129,7 @@ int import_fork_tar_x(int tree_fd, int userns_fd, PidRef *ret_pid) {
                 if (unshare(CLONE_NEWNET) < 0)
                         log_debug_errno(errno, "Failed to lock tar into network namespace, ignoring: %m");
 
-                r = capability_bounding_set_drop(retain, true);
+                r = capability_bounding_set_drop(retain, /* right_now= */ true);
                 if (r < 0)
                         log_debug_errno(r, "Failed to drop capabilities, ignoring: %m");
 
@@ -204,7 +208,7 @@ int import_fork_tar_c(int tree_fd, int userns_fd, PidRef *ret_pid) {
                 if (hardlink_db_fd < 0)
                         log_debug_errno(hardlink_db_fd, "Failed to allocate hardlink db, ignoring: %m");
 
-                r = capability_bounding_set_drop(retain, true);
+                r = capability_bounding_set_drop(retain, /* right_now= */ true);
                 if (r < 0)
                         log_debug_errno(r, "Failed to drop capabilities, ignoring: %m");
 
@@ -277,14 +281,14 @@ int import_mangle_os_tree_fd(int tree_fd, int userns_fd, ImportFlags flags) {
         } else if (errno != 0)
                 return log_error_errno(errno, "Failed to iterate through directory '%s': %m", path);
 
-        _cleanup_close_ int child_fd = openat(dirfd(d), child, O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK);
+        _cleanup_close_ int child_fd = xopenat(dirfd(d), child, O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK);
         if (child_fd < 0) {
-                if (IN_SET(errno, ENOTDIR, ELOOP)) {
-                        log_debug_errno(errno, "Child '%s' of directory '%s' is not a directory, leaving things as they are.", child, path);
+                if (IN_SET(child_fd, -ENOTDIR, -ELOOP)) {
+                        log_debug_errno(child_fd, "Child '%s' of directory '%s' is not a directory, leaving things as they are.", child, path);
                         return 0;
                 }
 
-                return log_debug_errno(errno, "Failed to open file '%s/%s': %m", path, child);
+                return log_debug_errno(child_fd, "Failed to open file '%s/%s': %m", path, child);
         }
 
         if (fstat(child_fd, &st) < 0)
@@ -353,9 +357,9 @@ int import_mangle_os_tree_fd(int tree_fd, int userns_fd, ImportFlags flags) {
 int import_mangle_os_tree(const char *path, int userns_fd, ImportFlags flags) {
         assert(path);
 
-        _cleanup_close_ int fd = open(path, O_DIRECTORY|O_CLOEXEC|O_PATH);
+        _cleanup_close_ int fd = xopenat(AT_FDCWD, path, O_DIRECTORY|O_PATH);
         if (fd < 0)
-                return log_error_errno(errno, "Failed to open '%s': %m", path);
+                return log_error_errno(fd, "Failed to open '%s': %m", path);
 
         return import_mangle_os_tree_fd(fd, userns_fd, flags);
 }
@@ -431,8 +435,8 @@ int import_allocate_event_with_signals(sd_event **ret) {
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate event loop: %m");
 
-        (void) sd_event_add_signal(event, NULL, SIGTERM|SD_EVENT_SIGNAL_PROCMASK, interrupt_signal_handler,  NULL);
-        (void) sd_event_add_signal(event, NULL, SIGINT|SD_EVENT_SIGNAL_PROCMASK, interrupt_signal_handler, NULL);
+        (void) sd_event_add_signal(event, /* ret= */ NULL, SIGTERM|SD_EVENT_SIGNAL_PROCMASK, interrupt_signal_handler,  /* userdata= */ NULL);
+        (void) sd_event_add_signal(event, /* ret= */ NULL, SIGINT|SD_EVENT_SIGNAL_PROCMASK, interrupt_signal_handler, /* userdata= */ NULL);
 
         *ret = TAKE_PTR(event);
         return 0;
@@ -496,5 +500,110 @@ int import_zero_fill(int fd, uint64_t offset, uint64_t size_max, uint64_t skip) 
         if (r < 0)
                 return log_error_errno(r, "Failed to fill up destination with zeroes: %m");
 
+        return 0;
+}
+
+void import_digest_init(ImportDigest *d, const struct iovec *expected) {
+        assert(d);
+
+        /* If 'expected' is NULL or empty, verification is turned off */
+
+        *d = (ImportDigest) {
+                .enabled = iovec_is_set(expected),
+        };
+
+        if (d->enabled) {
+                assert(expected->iov_len == sizeof(d->expected));
+                memcpy(d->expected, expected->iov_base, sizeof(d->expected));
+        }
+
+        import_digest_reset(d);
+}
+
+void import_digest_reset(ImportDigest *d) {
+        assert(d);
+
+        if (d->enabled)
+                sha256_init_ctx(&d->ctx);
+}
+
+void import_digest_update(ImportDigest *d, const void *p, size_t sz) {
+        assert(d);
+        assert(p || sz == 0);
+
+        if (d->enabled)
+                sha256_process_bytes(p, sz, &d->ctx);
+}
+
+int import_digest_verify(ImportDigest *d) {
+        uint8_t digest[SHA256_DIGEST_SIZE];
+
+        assert(d);
+
+        if (!d->enabled)
+                return 0;
+
+        sha256_finish_ctx(&d->ctx, digest);
+
+        if (memcmp(digest, d->expected, sizeof(digest)) != 0) {
+                _cleanup_free_ char *h = hexmem(digest, sizeof(digest)), *e = hexmem(d->expected, sizeof(d->expected));
+
+                return log_error_errno(SYNTHETIC_ERRNO(EBADMSG),
+                                       "SHA256 digest of decoded data (%s) does not match expected digest (%s), refusing.",
+                                       strna(h), strna(e));
+        }
+
+        log_debug("SHA256 digest of decoded data matches expected digest.");
+        return 0;
+}
+
+int import_parse_sha256_argument(const char *option, const char *s, struct iovec *checksum) {
+        uint8_t digest[SHA256_DIGEST_SIZE];
+        int r;
+
+        assert(option);
+        assert(s);
+        assert(checksum);
+
+        /* Parses a SHA256 digest in hexadecimal notation. An empty string resets the setting. */
+
+        if (isempty(s)) {
+                iovec_done(checksum);
+                return 0;
+        }
+
+        r = parse_sha256(s, digest);
+        if (r < 0)
+                return log_error_errno(r, "Failed to parse %s argument, 64 hexadecimal characters expected: %s", option, s);
+
+        r = iovec_done_and_memdup(checksum, &IOVEC_MAKE(digest, sizeof(digest)));
+        if (r < 0)
+                return log_oom();
+
+        return 0;
+}
+
+int import_parse_compression_argument(const char *option, const char *s, Compression *ret) {
+        assert(option);
+        assert(s);
+        assert(ret);
+
+        /* Parses the argument of a --compression= switch: "auto" selects detection from the data (i.e.
+         * _COMPRESSION_INVALID), otherwise the algorithm by name, including "none". */
+
+        if (streq(s, "auto")) {
+                *ret = _COMPRESSION_INVALID;
+                return 0;
+        }
+
+        /* The string table calls COMPRESSION_NONE "uncompressed" (for importd compatibility), accept the
+         * more natural "none" too. */
+        Compression c = streq(s, "none") ? COMPRESSION_NONE : compression_from_string_harder(s);
+        if (c < 0)
+                return log_error_errno(c, "Failed to parse %s argument, unknown compression algorithm: %s", option, s);
+        if (!compression_supported(c))
+                return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "Compression algorithm specified in %s argument not supported: %s", option, s);
+
+        *ret = c;
         return 0;
 }

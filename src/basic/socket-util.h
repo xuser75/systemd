@@ -90,11 +90,11 @@ bool sockaddr_equal(const union sockaddr_union *a, const union sockaddr_union *b
 
 int fd_set_sndbuf(int fd, size_t n, bool increase);
 static inline int fd_inc_sndbuf(int fd, size_t n) {
-        return fd_set_sndbuf(fd, n, true);
+        return fd_set_sndbuf(fd, n, /* increase= */ true);
 }
 int fd_set_rcvbuf(int fd, size_t n, bool increase);
 static inline int fd_increase_rxbuf(int fd, size_t n) {
-        return fd_set_rcvbuf(fd, n, true);
+        return fd_set_rcvbuf(fd, n, /* increase= */ true);
 }
 
 DECLARE_STRING_TABLE_LOOKUP_WITH_FALLBACK(ip_tos, int);
@@ -108,14 +108,17 @@ typedef enum {
 bool ifname_valid_char(char a) _const_;
 bool ifname_valid_full(const char *p, IfnameValidFlags flags) _pure_;
 static inline bool ifname_valid(const char *p) {
-        return ifname_valid_full(p, 0);
+        return ifname_valid_full(p, /* flags= */ 0);
 }
 bool address_label_valid(const char *p) _pure_;
 
 int getpeercred(int fd, struct ucred *ucred);
 int getpeersec(int fd, char **ret);
 int getpeergroups(int fd, gid_t **ret);
-int getpeerpidfd(int fd);
+int getpeerpidfd_full(int fd, unsigned flags);
+static inline int getpeerpidfd(int fd) {
+        return getpeerpidfd_full(fd, /* flags= */ 0);
+}
 int getpeerpidref(int fd, PidRef *ret);
 
 ssize_t send_one_fd_iov_sa(
@@ -206,7 +209,18 @@ int socket_autobind(int fd, char **ret_name);
 #define CMSG_SPACE_TIMESPEC                                             \
         (CMSG_SPACE(sizeof(struct timespec)) + CMSG_SPACE(2 * sizeof(uint64_t)))
 
-ssize_t recvmsg_safe(int sockfd, struct msghdr *msg, int flags);
+typedef enum RecvMsgSafeFlags {
+        /* By default recvmsg_safe() suppresses AF_INET/AF_INET6 datagrams whose source port is 0. Raw IP
+         * sockets (SOCK_RAW, e.g. ICMP/ICMPv6/NDisc) and ICMP "ping" sockets (SOCK_DGRAM + IPPROTO_ICMP)
+         * have no concept of ports, and the kernel always reports the source port as 0 for them. Set this
+         * flag when receiving from such sockets, otherwise every datagram would be dropped. */
+        RECVMSG_SAFE_ALLOW_PORT_ZERO = 1 << 0,
+} RecvMsgSafeFlags;
+
+ssize_t recvmsg_safe_full(int sockfd, struct msghdr *msg, int flags, RecvMsgSafeFlags safe_flags);
+static inline ssize_t recvmsg_safe(int sockfd, struct msghdr *msg, int flags) {
+        return recvmsg_safe_full(sockfd, msg, flags, /* safe_flags= */ 0);
+}
 
 int socket_get_family(int fd);
 int socket_set_recvpktinfo(int fd, int af, bool b);

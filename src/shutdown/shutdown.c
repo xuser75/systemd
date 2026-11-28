@@ -68,7 +68,7 @@ COMMAND(
         "systemd-shutdown\0",
         "Execute the final phase of system shutdown.",
         .argspec = "reboot|poweroff|halt|kexec|exit\0",
-        .man_pages = "systemd-shutdown(8)\0",
+        .man_page = "systemd-shutdown(8)",
 );
 
 static int parse_argv(int argc, char *argv[]) {
@@ -308,10 +308,9 @@ static void init_watchdog(void) {
                 r = parse_pid(s, &pid);
                 if (r < 0)
                         log_warning_errno(r, "Failed to parse $WATCHDOG_PID, ignoring: %s", s);
-                else if (pid != getpid_cached()) {
-                        log_warning("$WATCHDOG_PID set, but not to " PID_FMT ", skipping watchdog logic.", getpid_cached());
-                        return;
-                }
+                else if (pid != getpid_cached())
+                        return (void) log_warning("$WATCHDOG_PID set, but not to " PID_FMT ", skipping watchdog logic.",
+                                                  getpid_cached());
         }
 
         s = secure_getenv("WATCHDOG_DEVICE");
@@ -460,7 +459,7 @@ static int run(int argc, char *argv[]) {
         else if (streq(arg_verb, "kexec"))
                 cmd = LINUX_REBOOT_CMD_KEXEC;
         else if (streq(arg_verb, "exit"))
-                cmd = 0; /* ignored, just checking that arg_verb is valid */
+                cmd = RB_POWER_OFF; /* We cannot exit() on the host, fall back to another method. */
         else {
                 r = log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Unknown action '%s'.", arg_verb);
                 goto error;
@@ -489,7 +488,7 @@ static int run(int argc, char *argv[]) {
 
         /* We need to make mounts private so that we can MS_MOVE in unmount_all(). Kernel does not allow
          * MS_MOVE when parent mountpoints have shared propagation. */
-        if (mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL) < 0)
+        if (mount(/* source= */ NULL, "/", /* filesystemtype= */ NULL, MS_REC|MS_PRIVATE, /* data= */ NULL) < 0)
                 log_warning_errno(errno, "Failed to make mounts private, ignoring: %m");
 
         /* Synchronize everything that is not written to disk yet at this point already. This is a good idea so that
@@ -503,10 +502,10 @@ static int run(int argc, char *argv[]) {
         (void) disable_binfmt();
 
         log_info("Sending SIGTERM to remaining processes...");
-        broadcast_signal(SIGTERM, true, true, arg_timeout);
+        broadcast_signal(SIGTERM, /* wait_for_exit= */ true, /* send_sighup= */ true, arg_timeout);
 
         log_info("Sending SIGKILL to remaining processes...");
-        broadcast_signal(SIGKILL, true, false, arg_timeout);
+        broadcast_signal(SIGKILL, /* wait_for_exit= */ true, /* send_sighup= */ false, arg_timeout);
 
         bool need_umount = !in_container, need_swapoff = !in_container, need_loop_detach = !in_container,
              need_dm_detach = !in_container, need_md_detach = !in_container,
@@ -521,7 +520,7 @@ static int run(int argc, char *argv[]) {
                 /* Let's trim the cgroup tree on each iteration so that we leave an empty cgroup tree around,
                  * so that container managers get a nice notify event when we are down */
                 if (cgroup)
-                        (void) cg_trim(cgroup, false);
+                        (void) cg_trim(cgroup, /* delete_root= */ false);
 
                 if (need_umount) {
                         log_info("Unmounting file systems.");
@@ -690,13 +689,12 @@ static int run(int argc, char *argv[]) {
         dual_timestamp_now(&shutdown_late_finish);
         (void) luo_serialization_add_shutdown_timestamps(&luo_serialization, &shutdown_late_start, &shutdown_late_finish);
 
-        if (streq(arg_verb, "exit")) {
-                if (in_container) {
-                        log_info("Exiting container.");
-                        return arg_exit_code;
-                }
-
-                cmd = RB_POWER_OFF; /* We cannot exit() on the host, fallback on another method. */
+        /* In a container, prefer exiting over reboot(RB_POWER_OFF/RB_HALT_SYSTEM) when shutting down, so
+         * that our exit status is propagated to the container manager. (For reboots we stick to reboot(),
+         * since that is how the container manager learns that a reboot was requested.) */
+        if (in_container && IN_SET(cmd, RB_POWER_OFF, RB_HALT_SYSTEM)) {
+                log_info("Exiting container.");
+                return arg_exit_code;
         }
 
         switch (cmd) {
@@ -739,7 +737,7 @@ static int run(int argc, char *argv[]) {
                 /* If we are in a container, and we lacked CAP_SYS_BOOT just exit, this will kill our
                  * container for good. */
                 log_info("Exiting container.");
-                return 0;
+                return arg_exit_code;
         }
 
         r = log_error_errno(errno, "Failed to invoke reboot(): %m");

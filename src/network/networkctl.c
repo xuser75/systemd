@@ -43,7 +43,7 @@ STATIC_DESTRUCTOR_REGISTER(arg_drop_in, freep);
 COMMAND(
         "networkctl\0",
         "Query and control the networking subsystem.",
-        .man_pages = "networkctl(1)\0",
+        .man_page = "networkctl(1)",
         .option_namespace = "networkctl",
         .pager_flags = &arg_pager_flags,
 );
@@ -125,7 +125,7 @@ static int parse_argv(int argc, char *argv[], char ***remaining_args) {
                         arg_stats = true;
                         break;
 
-                OPTION('l', "full", NULL, "Do not ellipsize output"):
+                OPTION_COMMON_FULL:
                         arg_full = true;
                         break;
 

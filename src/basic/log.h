@@ -62,9 +62,7 @@ bool log_get_show_location(void) _pure_;
 void log_show_time(bool b);
 bool log_get_show_time(void) _pure_;
 void log_show_tid(bool b);
-bool log_get_show_tid(void) _pure_;
 void log_show_executable(bool b);
-bool log_get_show_executable(void) _pure_;
 
 int log_show_color_from_string(const char *e);
 int log_show_location_from_string(const char *e);
@@ -396,7 +394,7 @@ const char* _log_set_prefix(const char *prefix, bool force);
 void log_prefix_swap(const char **prefix);
 static inline const char* _log_unset_prefixp(const char **p) {
         assert(p);
-        _log_set_prefix(*p, true);
+        _log_set_prefix(*p, /* force= */ true);
         return NULL;
 }
 
